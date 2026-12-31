@@ -686,13 +686,13 @@ test "inline image mime" {
 fn ed_seed_b64() -> str { "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=" }
 
 test "dkim canonicalization" {
-    assert dkim_canonicalize_body(" C \r\nD \t E\r\n\r\n\r\n", "relaxed") == " C\r\nD E\r\n"
-    assert dkim_canonicalize_body("", "relaxed") == ""
-    assert dkim_canonicalize_body("", "simple") == "\r\n"
-    assert dkim_canonicalize_body("hello", "simple") == "hello\r\n"
-    assert dkim_canonicalize_body("hello\r\n\r\n\r\n", "simple") == "hello\r\n"
-    assert dkim_canonicalize_header("Subject:  Halo \r\n\t dunia  ", "relaxed") == "subject:Halo dunia"
-    assert dkim_canonicalize_header("Subject:  Halo ", "simple") == "Subject:  Halo "
+    assert dkim_canonicalize_body(" C \r\nD \t E\r\n\r\n\r\n", .Relaxed) == " C\r\nD E\r\n"
+    assert dkim_canonicalize_body("", .Relaxed) == ""
+    assert dkim_canonicalize_body("", .Simple) == "\r\n"
+    assert dkim_canonicalize_body("hello", .Simple) == "hello\r\n"
+    assert dkim_canonicalize_body("hello\r\n\r\n\r\n", .Simple) == "hello\r\n"
+    assert dkim_canonicalize_header("Subject:  Halo \r\n\t dunia  ", .Relaxed) == "subject:Halo dunia"
+    assert dkim_canonicalize_header("Subject:  Halo ", .Simple) == "Subject:  Halo "
 }
 
 test "dkim ed25519 sign and verify" {
@@ -2427,8 +2427,8 @@ test "negative diff r4 imap literal criteria flag atom header spoof redact varia
 
 test "audit utf8 dkim imap smtp rsa oversign" {
     // Multi-byte UTF-8 through byte loops (was mid-scalar slicing).
-    assert dkim_canonicalize_body("café  ☕ x\r\n", "relaxed") == "café ☕ x\r\n"
-    assert dkim_canonicalize_header("Subject:  café   ☕ ", "relaxed") == "subject:café ☕"
+    assert dkim_canonicalize_body("café  ☕ x\r\n", .Relaxed) == "café ☕ x\r\n"
+    assert dkim_canonicalize_header("Subject:  café   ☕ ", .Relaxed) == "subject:café ☕"
     assert imap_quote("café \"☕\"") == "\"café \\\"☕\\\"\""
     assert imap_mutf7_decode("café ☕") == "café ☕"
     let (quoted, _) = read_quoted("\"café \\\"☕\\\"\" rest", 0)
@@ -3169,3 +3169,255 @@ test "audit mail04 incremental imap scan utf8 fail visible" {
     assert redact_secrets("echo caf%C3%A9", ["café"]) == "echo [redacted]"
 }
 
+test "negative diff4 dkim canon fws slash unknown mode" {
+    // RFC 6376 c-tag grammar allows FWS around the slash; a
+    // conforming "relaxed / simple" must sign (and verify),
+    // while unknown names / extra slashes stay refused.
+    let msg = sample()
+    let mime = ok_str(build_mime(msg))
+    let config = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+        canonicalization: "relaxed / simple",
+    }
+    let signed = ok_str(dkim_sign(mime, config))
+    assert signed.contains("c=relaxed/simple")
+    let record = ok_str(dkim_dns_record(config))
+    let public = record[record.len() - 44..record.len()].clone()
+    assert dkim_verify(signed, public) is .Ok(true)
+    let bad = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+        canonicalization: "relaxed/simple/relaxed",
+    }
+    assert dkim_sign(mime, bad) is .Err(m) && mail_error_category(m) == "validation"
+    // Unknown mode is refused, never guessed: the pure helpers
+    // take the closed DkimCanonMode enum, and the string parser
+    // is a validation (non-retryable) error for unknown names.
+    assert dkim_canon_mode("bogus") is .Err(m)
+        && mail_error_category(m) == "validation"
+    assert match dkim_canon_mode(" Relaxed ") {
+        .Ok(m) => dkim_canonicalize_body("a  b\r\n", m) == "a b\r\n",
+        .Err(_) => false,
+    }
+    assert dkim_canonicalize_body("a  b\r\n", .Simple) == "a  b\r\n"
+    assert dkim_canonicalize_header("Subject:  Halo ", .Simple) == "Subject:  Halo "
+}
+
+test "negative diff4 outcome cause taxonomy structure malformed" {
+    // A struct-literal not_sent cause without a category prefix
+    // is wrapped, so the legacy wrapper never returns an
+    // unclassifiable ("unknown") error.
+    let forged = SendOutcome {
+        kind: "not_sent".clone(), stage: "x".clone(),
+        message_id: "<x@example.com>".clone(), cause: "boom".clone(),
+    }
+    assert send_outcome_result(forged) is .Err(m)
+        && mail_error_category(m) == "transport" && m.contains("boom")
+    let legit = SendOutcome {
+        kind: "not_sent".clone(), stage: "x".clone(),
+        message_id: "<x@example.com>".clone(),
+        cause: "validation: bad message".clone(),
+    }
+    assert send_outcome_result(legit) is .Err(m)
+        && mail_error_category(m) == "validation"
+    // The checked BODYSTRUCTURE parser refuses malformed input
+    // as a protocol error instead of reading it as no parts.
+    for bad in ["(((", ")", "(\"text\" \"plain\"", "(\"text\" \"plain\") junk",
+        "(\"text\" \"plain)"] {
+        assert imap_parse_structure_checked(bad.clone()) is .Err(m)
+            && mail_error_category(m) == "protocol"
+        assert imap_parse_structure(bad.clone()).is_empty()
+    }
+    // Controls: a well-formed structure and empty input parse.
+    assert imap_parse_structure_checked(
+        "(\"text\" \"plain\" NIL NIL NIL \"7bit\" 10 1)") is .Ok(parts)
+        && parts.len() == 1
+    assert imap_parse_structure_checked("") is .Ok(parts) && parts.is_empty()
+    assert imap_parse_structure_checked("NIL") is .Ok(parts) && parts.is_empty()
+}
+
+test "negative diff4 data dot stuffing plain credential gates" {
+    // DATA transparency edges: lone CR before a dot, trailing
+    // CR, a body that is only dot lines, empty payload.
+    assert smtp_data_payload("") == "\r\n.\r\n"
+    assert smtp_data_payload("a\r.b") == "a\r\n..b\r\n.\r\n"
+    assert smtp_data_payload("a\r") == "a\r\n.\r\n"
+    assert smtp_data_payload(".\r\n.\r\n") == "..\r\n..\r\n.\r\n"
+    assert dot_stuff("a\n\n.b") == "a\r\n\r\n..b"
+    // Plain credentials to a non-loopback host are refused for
+    // every mechanism (CRAM-MD5 included), SMTP and IMAP alike;
+    // lookalike loopback spellings do not count.
+    let remote = Config {
+        host: "mail.example.com", tls: "plain", auth: "cram-md5",
+        username: "ana@example.com", password: "fake-frag",
+    }
+    assert validate_config(remote) is .Err(m) && mail_error_category(m) == "config"
+    let imap_remote = ImapConfig {
+        host: "mail.example.com", tls: "plain", auth: "cram-md5",
+        username: "ana@example.com", password: "fake-frag",
+    }
+    assert validate_imap_config(imap_remote) is .Err(m)
+        && mail_error_category(m) == "config"
+    assert !is_loopback_host("localhost.")
+    assert !is_loopback_host("127.0.0.1.")
+    assert !is_loopback_host("0.0.0.0")
+    assert is_loopback_host("127.255.0.9")
+}
+
+test "negative diff5 envelope checked malformed fail-closed" {
+    // The checked parser refuses damaged ENVELOPE input as a
+    // protocol error; the unchecked parser keeps its legacy
+    // empty/partial reading (pinned here so the difference is
+    // a documented API decision, not an accident).
+    for bad in ["", "garbage", "* 1 FETCH (UID 7)",
+        "* 1 FETCH (ENVELOPE NIL)",
+        "* 1 FETCH (ENVELOPE (\"date\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" NIL NIL NIL NIL NIL NIL NIL \"<m@example.com>\" \"extra\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((\"Ana\" NIL \"ana\" \"example.com\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj))",
+        "* 1 FETCH (ENVELOPE (date \"subj\" NIL NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((\"Ana\" \"ana\")) NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" () NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
+        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" \"ana@example.com\" NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))"] {
+        assert imap_parse_envelope_checked(bad.clone()) is .Err(m)
+            && mail_error_category(m) == "protocol"
+    }
+    assert imap_parse_envelope("garbage").subject.is_empty()
+    assert imap_parse_envelope("* 1 FETCH (ENVELOPE (\"date\"))").date == "date"
+    // Excess nesting is a budget error, not a stack overflow.
+    let deep = "* 1 FETCH (ENVELOPE ".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 80 { break }
+        deep.push("(")
+        i = i + 1
+    }
+    assert imap_parse_envelope_checked(deep) is .Err(m)
+        && mail_error_category(m) == "budget"
+    // Controls: a well-formed envelope (NIL scalars, group
+    // markers, a later FETCH item after the list) parses, and
+    // checked/unchecked agree on it.
+    let line = "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((NIL NIL \"group\" NIL) (\"Ana\" NIL \"ana\" \"example.com\") (NIL NIL NIL NIL)) NIL NIL NIL NIL NIL NIL \"<m@example.com>\") UID 7)"
+    assert match imap_parse_envelope_checked(line) {
+        .Ok(env) => env.subject == "subj"
+            && env.from == "\"Ana\" <ana@example.com>"
+            && env.message_id == "<m@example.com>",
+        .Err(_) => false,
+    }
+    assert match imap_parse_envelope_checked(
+        "* 1 FETCH (ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL))") {
+        .Ok(env) => env.subject.is_empty() && env.from.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+test "negative diff5 dkim q fws external verify" {
+    // Externally produced signature (openssl Ed25519 over the
+    // RFC 8463 digest, fake test seed) whose DKIM-Signature
+    // carries q= with FWS around the slash, as a conforming
+    // external signer may emit it: verify must accept the
+    // grammar and the signature, not merely fail to reject it.
+    let external = "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; q= dns / txt; d=example.com; s=ed1; t=1700000000; h=from:to:subject:date:message-id:mime-version:content-type; bh=GC+KKrCeetlfsmCAxiTGqskP6lufcarvT2q+TtgyLdI=; b=D4WqdbVyIYI7yh7tZkG5lgeV3wzEUWFz9u6TGwrHK8QF46AgyUuAzD4NPWtkxgcTmTnXGA/88LTpsBS97SI4Cw==\r\nFrom: \"Ana\" <ana@example.com>\r\nTo: \"Budi\" <budi@example.com>\r\nSubject: Hello\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <t1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi Budi\r\n"
+    let public = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+    assert dkim_verify(external, public) is .Ok(true)
+    assert match dkim_verify_detailed(external, public, 1700000100) {
+        .Ok(r) => r.valid && r.aligned_from && !r.expired,
+        .Err(_) => false,
+    }
+    // Other q= spellings reach the hash check (Ok(false): the
+    // signed bytes changed), never a grammar refusal.
+    assert dkim_verify(external.replace("q= dns / txt", "q=dns/txt"), public) is .Ok(false)
+    assert dkim_verify(external.replace("q= dns / txt", "q=\tdns\t/\ttxt"), public) is .Ok(false)
+    // Unknown methods and extra slashes stay refused.
+    for bad_q in ["q= dns / bogus", "q=dns/txt/extra", "q=txt/dns", "q=/txt"] {
+        assert dkim_verify(external.replace("q= dns / txt", bad_q.clone()), public)
+            is .Err(m) && mail_error_category(m) == "validation"
+    }
+}
+
+test "negative diff5 bracket ipv6 loopback config" {
+    // Bare and bracketed IP-literal hosts are the same host:
+    // config validation, the loopback gate, resolution and
+    // the TLS server name all read them alike (previously
+    // is_valid_hostname/is_loopback_host accepted "[::1]"
+    // while validate_config refused it).
+    for host in ["::1", "[::1]", "2001:db8::1", "[2001:db8::1]", "[127.0.0.1]"] {
+        assert validate_config(Config { host: host.clone() }) is .Ok(_)
+        assert validate_imap_config(ImapConfig { host: host.clone() }) is .Ok(_)
+    }
+    assert validate_config(Config { tls_server_name: "[::1]" }) is .Ok(_)
+    assert validate_imap_config(ImapConfig { tls_server_name: "[::1]" }) is .Ok(_)
+    assert unbracket_ip_host("[::1]") == "::1"
+    assert unbracket_ip_host("::1") == "::1"
+    assert is_loopback_host("[::1]") && is_loopback_host("[127.0.0.1]")
+    assert !is_loopback_host("[::2]") && !is_loopback_host("[2001:db8::1]")
+    assert !is_loopback_host("[0.0.0.0]")
+    // Plain credentials to a bracketed loopback stay allowed;
+    // to a bracketed non-loopback they stay refused.
+    assert validate_config(Config {
+        host: "[::1]", tls: "plain", auth: "plain",
+        username: "ana@example.com", password: "fake-frag",
+    }) is .Ok(_)
+    assert validate_imap_config(ImapConfig {
+        host: "[127.0.0.1]", tls: "plain",
+        username: "ana@example.com", password: "fake-frag",
+    }) is .Ok(_)
+    assert validate_config(Config {
+        host: "[2001:db8::1]", tls: "plain", auth: "plain",
+        username: "ana@example.com", password: "fake-frag",
+    }) is .Err(m) && mail_error_category(m) == "config"
+    // Brackets do not launder a DNS name or a malformed literal.
+    for bad_host in ["[mail.example.com]", "[localhost]", "[::1", "::1]",
+            "[12345::1]", "[]", "[127.1]"] {
+        assert validate_config(Config { host: bad_host.clone() }) is .Err(_)
+        assert validate_imap_config(ImapConfig { host: bad_host.clone() }) is .Err(_)
+    }
+}
+
+test "negative qc2 dkim canon mode closed enum" {
+    // Every scanner agrees: an unknown mode name is a
+    // validation (non-retryable) error, never simple, never
+    // relaxed. Covers the single-mode parser, both sides of
+    // the c= slash on the sign path, and the c= tag on the
+    // verify path; FWS around the slash stays accepted.
+    for bad in ["bogus", "", "  ", "relaxed/simple", "rel axed",
+        "simple\trelaxed", "relaxed\r\n/simple"] {
+        assert dkim_canon_mode(bad.clone()) is .Err(m)
+            && mail_error_category(m) == "validation"
+    }
+    assert match dkim_canon_mode(" SIMPLE ") {
+        .Ok(m) => dkim_canonicalize_header("Subject:  Halo ", m) == "Subject:  Halo ",
+        .Err(_) => false,
+    }
+    let mime = ok_str(build_mime(sample()))
+    for bad_canon in ["bogus/relaxed", "relaxed/bogus", "bogus",
+        "relaxed/", "/relaxed", "relaxed / bogus"] {
+        let cfg = DkimConfig {
+            domain: "example.com", selector: "ed1",
+            private_key: ed_seed_b64(), timestamp: 1700000000,
+            canonicalization: bad_canon.clone(),
+        }
+        assert dkim_sign(mime.clone(), cfg) is .Err(m)
+            && mail_error_category(m) == "validation"
+    }
+    // FWS (spaces and tabs) around the slash signs and verifies.
+    let fws = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+        canonicalization: " relaxed\t/\tsimple ",
+    }
+    let signed = ok_str(dkim_sign(mime, fws))
+    assert signed.contains("c=relaxed/simple")
+    let record = ok_str(dkim_dns_record(fws))
+    let public = record[record.len() - 44..record.len()].clone()
+    assert dkim_verify(signed.clone(), public.clone()) is .Ok(true)
+    // The same unknown name arriving in a c= tag is refused
+    // on the verify path too, not canonicalized either way.
+    let forged = signed.replace("c=relaxed/simple", "c=bogus/simple")
+    assert dkim_verify(forged, public.clone()) is .Err(m)
+        && mail_error_category(m) == "validation"
+    let forged2 = signed.replace("c=relaxed/simple", "c=relaxed / bogus")
+    assert dkim_verify(forged2, public) is .Err(m)
+        && mail_error_category(m) == "validation"
+}

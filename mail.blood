@@ -383,15 +383,32 @@ pub fn mail_error_category(message: str) -> str {
     "unknown".clone()
 }
 
+// Bracketed IP-literal form ("[::1]", "[127.0.0.1]") is how
+// URLs and HELO address literals spell an IP host, and
+// is_valid_hostname accepts it; config validation used to
+// refuse it while the hostname/loopback checks accepted it.
+// Strip the brackets at every use site that needs the bare
+// address (resolution, TLS server name, loopback check) so
+// the two spellings cannot diverge. A bracketed DNS name
+// stays invalid: is_valid_hostname only brackets IP literals.
+fn unbracket_ip_host(host: str) -> str {
+    let h = host.trim()
+    if h.len() > 2 && h.starts_with("[") && h.ends_with("]") {
+        return h[1..h.len() - 1].clone()
+    }
+    h.clone()
+}
+
 // True only for loopback hosts: exactly localhost (a
 // *.localhost name is resolver-dependent and not trusted),
-// ::1, and 127.0.0.0/8 with valid octets. A DNS name that merely
+// ::1, and 127.0.0.0/8 with valid octets (bracketed IP-literal
+// spellings included). A DNS name that merely
 // resolves to loopback does not count: the check is on the
 // configured host string, before any resolution.
 pub fn is_loopback_host(host: str) -> bool {
-    let h = lower(host.trim())
+    let h = lower(unbracket_ip_host(host))
     if h == "localhost" { return true }
-    if h == "::1" || h == "[::1]" { return true }
+    if h == "::1" { return true }
     let parts = h.split(".")
     if parts.len() != 4 { return false }
     if parts[0] != "127" { return false }
@@ -1889,7 +1906,7 @@ pub fn validate_config(config: Config) -> Result<bool, str> {
         && auth_mode != "oauthbearer" && auth_mode != "none" && !auth_mode.is_empty() {
         return .Err("config: unknown auth mode: ${config.auth} (use auto, plain, login, cram-md5, xoauth2, oauthbearer or none)")
     }
-    if !is_valid_hostname(config.host) || config.host.starts_with("[") {
+    if !is_valid_hostname(config.host) {
         return .Err("config: invalid host: ${sanitize_wire_text(config.host)}")
     }
     if config.port == 0 || config.port > 65535 {
@@ -1926,8 +1943,7 @@ pub fn validate_config(config: Config) -> Result<bool, str> {
         return .Err("config: auth=${config.auth} needs a username")
     }
     if !config.tls_server_name.is_empty()
-        && (!is_valid_hostname(config.tls_server_name)
-            || config.tls_server_name.starts_with("[")) {
+        && !is_valid_hostname(config.tls_server_name) {
         return .Err("tls: invalid TLS server name")
     }
     if !config.dkim_domain.is_empty() && !dkim_domain_ok(lower(config.dkim_domain)) {
@@ -2806,7 +2822,15 @@ pub fn send_outcome_result(outcome: SendOutcome) -> Result<str, str> {
     if outcome.cause.is_empty() {
         return .Err("transport: not sent at stage ${stage} message_id=${message_id}")
     }
-    .Err(sanitize_wire_text(outcome.cause))
+    // Every error this package returns carries a category
+    // prefix; a struct-literal cause without one is wrapped
+    // rather than leaking an unclassifiable ("unknown") error
+    // to callers branching on mail_error_category.
+    let cause = sanitize_wire_text(outcome.cause)
+    if mail_error_category(cause) == "unknown" {
+        return .Err("transport: ${cause}")
+    }
+    .Err(cause)
 }
 
 pub struct Mock {
@@ -3092,6 +3116,7 @@ pub fn assert_no_pre_tls_leftover(buffer: str, pending: Vec<u8>) -> Result<bool,
 }
 
 fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let host = unbracket_ip_host(host)
     let port16: u16 = port.to_u16()
     if lower(host) == "localhost" {
         // is_loopback_host is case-insensitive, so resolution
@@ -3182,7 +3207,7 @@ fn upgrade_tls(config: Config, move fd: std.os.Fd) -> Result<Transport, str>
             .Err(_) => { std.os.close_quiet(move fd); return .Err("tls: cannot parse TLS root PEM file") },
         }
     }
-    let name_text = if config.tls_server_name.is_empty() { config.host.clone() } else { config.tls_server_name.clone() }
+    let name_text = unbracket_ip_host(if config.tls_server_name.is_empty() { config.host.clone() } else { config.tls_server_name.clone() })
     let server_name = match try tls.ServerName.parse(name_text) {
         .Ok(name) => name,
         .Err(_) => { std.os.close_quiet(move fd); return .Err("tls: invalid TLS server name") },

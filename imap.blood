@@ -385,7 +385,7 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
         && auth_mode != "cram-md5" && auth_mode != "auto" && !auth_mode.is_empty() {
         return .Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)")
     }
-    if !is_valid_hostname(config.host) || config.host.starts_with("[") {
+    if !is_valid_hostname(config.host) {
         return .Err("config: invalid imap host: ${sanitize_wire_text(config.host)}")
     }
     if config.port == 0 || config.port > 65535 {
@@ -409,8 +409,7 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
         return .Err("config: imap password/oauth_token set without username")
     }
     if !config.tls_server_name.is_empty()
-        && (!is_valid_hostname(config.tls_server_name)
-            || config.tls_server_name.starts_with("[")) {
+        && !is_valid_hostname(config.tls_server_name) {
         return .Err("tls: invalid TLS server name")
     }
     if config.tls_root_pem.len() > 4096 || has_ctl(config.tls_root_pem) {
@@ -782,6 +781,12 @@ fn imap_extract_scan(buf: str, tag: str, move scan: ImapScan) -> (ImapScan, Imap
             })
         }
         if !last.starts_with("* ") {
+            // Neither untagged, continuation, BYE, nor our tagged
+            // completion: a stale tagged reply from an earlier
+            // command, a malformed literal body read as lines,
+            // or plain garbage. Collecting it and waiting for
+            // our tag would let the stale response pollute this
+            // one; surface it as BAD so the session is dropped.
             return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse {
@@ -2057,7 +2062,12 @@ fn envelope_addresses(value: Sexpr) -> str {
 }
 
 // Parse the ENVELOPE of a FETCH response line. Subject and
-// display names have RFC 2047 encoded-words decoded.
+// display names have RFC 2047 encoded-words decoded. This
+// unchecked form is lossy by design: absent or malformed
+// input reads as an empty (or partial) Envelope, which a
+// caller cannot tell from a genuinely empty one. Prefer
+// imap_parse_envelope_checked wherever that distinction
+// matters; it is the fail-closed variant.
 pub fn imap_parse_envelope(line: str) -> Envelope {
     if line.len() > 1048576 { return Envelope {} }
     let up = upper(line)
@@ -2078,6 +2088,120 @@ pub fn imap_parse_envelope(line: str) -> Envelope {
     if fields.len() > 8 { env.in_reply_to = sanitize_wire_text(sexpr_text(fields[8].clone())) }
     if fields.len() > 9 { env.message_id = sanitize_wire_text(sexpr_text(fields[9].clone())) }
     env
+}
+
+fn envelope_nstring_ok(value: Sexpr) -> bool {
+    match value {
+        .Text(_) => true,
+        .Nil => true,
+        _ => false,
+    }
+}
+
+fn envelope_address_list_ok(value: Sexpr) -> bool {
+    match value {
+        .Nil => true,
+        .List(entries) => {
+            if entries.is_empty() { return false }
+            for entry in entries {
+                let fields = sexpr_list(entry)
+                if fields.len() != 4 { return false }
+                for field in fields {
+                    if !envelope_nstring_ok(field) { return false }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Checked ENVELOPE parsing (RFC 3501 envelope: exactly ten
+// fields -- date, subject, from, sender, reply-to, to, cc,
+// bcc, in-reply-to, message-id -- the scalar fields nstrings,
+// the address fields NIL or a non-empty list of four-nstring
+// address tuples). Malformed input is an explicit protocol
+// (or budget) error instead of an empty/partial Envelope a
+// caller could mistake for "no sender, no subject": no
+// ENVELOPE item, a non-list or truncated/unterminated value,
+// a field count other than ten, an atom where an nstring
+// belongs, or a misshapen address entry all fail closed.
+// Additive API: the unchecked parser above keeps its legacy
+// lossy behaviour, so nothing existing breaks.
+pub fn imap_parse_envelope_checked(line: str) -> Result<Envelope, str> {
+    if line.len() > 1048576 {
+        return .Err("budget: ENVELOPE line exceeds 1048576 byte budget")
+    }
+    let up = upper(line)
+    let at = find_opt(up, "ENVELOPE ", 0)
+    if at is .None {
+        return .Err("protocol: FETCH line has no ENVELOPE item")
+    }
+    let start = skip_spaces(line, (at ?? 0) + 9)
+    if start >= line.len() || line.byte(start) != 40 {
+        return .Err("protocol: ENVELOPE value is not a list")
+    }
+    // Balance/quote pre-scan of the envelope list itself
+    // (later FETCH items after its closing paren are fine),
+    // mirroring imap_parse_structure_checked: parens inside
+    // quotes and literals are data, not structure.
+    let depth: u64 = 0
+    let in_quote = false
+    let closed = false
+    let i = start
+    loop {
+        if i >= line.len() { break }
+        let b = line.byte(i)
+        if in_quote {
+            if b == 92 { i = i + 1 }
+            else if b == 34 { in_quote = false }
+        } else if b == 34 { in_quote = true }
+        else if b == 123 {
+            let crlf = find_opt(line, "\r\n", i)
+            if crlf is .Some(c) {
+                let n = imap_literal_len(" ${line[i..c]}")
+                if n is .Some(lit) {
+                    i = c + 2 + lit
+                    continue
+                }
+            }
+        } else if b == 40 {
+            depth = depth + 1
+            if depth > MAX_SEXPR_DEPTH {
+                return .Err("budget: ENVELOPE nesting exceeds ${MAX_SEXPR_DEPTH} level budget")
+            }
+        } else if b == 41 {
+            depth = depth - 1
+            if depth == 0 { closed = true; break }
+        }
+        i = i + 1
+    }
+    if in_quote {
+        return .Err("protocol: ENVELOPE has an unterminated quoted string")
+    }
+    if !closed {
+        return .Err("protocol: ENVELOPE has unbalanced parentheses")
+    }
+    let budget: Vec<u64> = [20000, 0]
+    let (value, _) = sexpr_parse_budget(line, start, mut budget)
+    if budget[1] == 1 {
+        return .Err("budget: ENVELOPE exceeds 20000 node budget")
+    }
+    let fields = sexpr_list(value)
+    if fields.len() != 10 {
+        return .Err("protocol: ENVELOPE has ${fields.len()} fields, expected 10")
+    }
+    for idx in [0u64, 1, 8, 9] {
+        if !envelope_nstring_ok(fields[idx].clone()) {
+            return .Err("protocol: ENVELOPE scalar field is not an nstring")
+        }
+    }
+    for idx in [2u64, 3, 4, 5, 6, 7] {
+        if !envelope_address_list_ok(fields[idx].clone()) {
+            return .Err("protocol: ENVELOPE address field is malformed")
+        }
+    }
+    .Ok(imap_parse_envelope(line))
 }
 
 fn imap_extract_structure(line: str) -> str {
@@ -2216,8 +2340,12 @@ pub fn imap_parse_structure_checked(structure: str) -> Result<Vec<BodyPart>, str
     if structure.len() > 1048576 {
         return .Err("budget: BODYSTRUCTURE exceeds 1048576 byte budget")
     }
-    // Cheap depth pre-scan (outside quotes) so excess nesting is
-    // an explicit error, not a silently truncated parse.
+    // Depth/balance pre-scan (outside quotes and literals) so
+    // excess nesting is an explicit budget error and a
+    // malformed structure ("(((", an unterminated quote, a
+    // stray ")") is an explicit protocol error -- the checked
+    // variant must not read garbage as an empty part list,
+    // which a caller could mistake for "no attachments".
     let depth: u64 = 0
     let in_quote = false
     let i: u64 = 0
@@ -2228,20 +2356,43 @@ pub fn imap_parse_structure_checked(structure: str) -> Result<Vec<BodyPart>, str
             if b == 92 { i = i + 1 }
             else if b == 34 { in_quote = false }
         } else if b == 34 { in_quote = true }
-        else if b == 40 {
+        else if b == 123 {
+            // Literal {n}\r\n<n bytes>: parens inside the
+            // payload are data, not structure.
+            let crlf = find_opt(structure, "\r\n", i)
+            if crlf is .Some(c) {
+                let n = imap_literal_len(" ${structure[i..c]}")
+                if n is .Some(lit) {
+                    i = c + 2 + lit
+                    continue
+                }
+            }
+        } else if b == 40 {
             depth = depth + 1
             if depth > MAX_SEXPR_DEPTH {
                 return .Err("budget: BODYSTRUCTURE nesting exceeds ${MAX_SEXPR_DEPTH} level budget")
             }
         } else if b == 41 {
-            if depth > 0 { depth = depth - 1 }
+            if depth == 0 {
+                return .Err("protocol: BODYSTRUCTURE has an unbalanced closing parenthesis")
+            }
+            depth = depth - 1
         }
         i = i + 1
     }
+    if in_quote {
+        return .Err("protocol: BODYSTRUCTURE has an unterminated quoted string")
+    }
+    if depth != 0 {
+        return .Err("protocol: BODYSTRUCTURE has unbalanced parentheses")
+    }
     let budget: Vec<u64> = [20000, 0]
-    let (value, _) = sexpr_parse_budget(structure, 0, mut budget)
+    let (value, end) = sexpr_parse_budget(structure, 0, mut budget)
     if budget[1] == 1 {
         return .Err("budget: BODYSTRUCTURE exceeds 20000 node budget")
+    }
+    if !structure[end..structure.len()].trim().is_empty() {
+        return .Err("protocol: trailing data after BODYSTRUCTURE")
     }
     collect_parts(value, mut parts)
     .Ok(parts)

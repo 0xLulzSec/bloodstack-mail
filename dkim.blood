@@ -18,8 +18,10 @@ pub struct DkimConfig {
     // "rsa-sha256" or "ed25519-sha256"; empty picks from the key.
     algorithm: str = "",
     canonicalization: str = "relaxed/relaxed",
-    // Header names to sign; empty uses a default set, filtered to
-    // the headers actually present. "from" is always included.
+    // Header names to sign; empty uses the default singleton set,
+    // named in h= whether present or not (absent names hash as
+    // empty, so a header injected in transit breaks the
+    // signature). "from" is always included.
     headers: Vec<str> = [],
     identity: str = "",
     timestamp: u64 = 0,
@@ -756,29 +758,66 @@ pub fn rsa_verify_sha256(public_key: str, data: Vec<u8>, signature: Vec<u8>) -> 
 
 // ---------- DKIM canonicalization ----------
 
-fn split_canon(canon: str) -> Result<(str, str), str> {
+// Closed canonicalization mode. The pure helpers below take
+// this enum, never a free-form string, so an unknown mode
+// cannot be silently read as either algorithm (the old
+// string form fell back to simple on main and, worse, to
+// whitespace-destroying relaxed on the audit branch).
+// String input (config c=, verify c= tag, caller text) goes
+// through dkim_canon_mode / split_canon, where an unknown
+// name is a validation error -- non-retryable, fail-closed.
+pub enum DkimCanonMode {
+    Simple,
+    Relaxed,
+}
+
+pub fn dkim_canon_mode(mode: str) -> Result<DkimCanonMode, str> {
+    let m = lower(mode.trim())
+    if m == "simple" { return .Ok(.Simple) }
+    if m == "relaxed" { return .Ok(.Relaxed) }
+    .Err("validation: unknown DKIM canonicalization mode: ${mode}")
+}
+
+fn dkim_canon_mode_name(mode: DkimCanonMode) -> str {
+    match mode {
+        .Simple => "simple",
+        .Relaxed => "relaxed",
+    }
+}
+
+fn split_canon(canon: str) -> Result<(DkimCanonMode, DkimCanonMode), str> {
+    // RFC 6376 c-tag grammar allows FWS around the slash
+    // ("relaxed / simple"); a conforming signer may emit it, so
+    // each side is trimmed (in dkim_canon_mode) before the
+    // allowlist check. Anything else (extra slashes, empty or
+    // unknown names) is refused as a validation error.
     let c = lower(canon.trim())
-    if c.is_empty() { return .Ok(("simple", "simple")) }
+    if c.is_empty() { return .Ok((.Simple, .Simple)) }
     let parts = c.split("/")
     if parts.len() == 1 {
-        if parts[0] == "simple" || parts[0] == "relaxed" {
-            return .Ok((parts[0].clone(), "simple"))
+        return match dkim_canon_mode(parts[0]) {
+            .Ok(m) => .Ok((m, .Simple)),
+            .Err(_) => .Err("validation: unknown DKIM canonicalization: ${canon}"),
         }
-        return .Err("validation: unknown DKIM canonicalization: ${canon}")
     }
-    if parts.len() == 2
-        && (parts[0] == "simple" || parts[0] == "relaxed")
-        && (parts[1] == "simple" || parts[1] == "relaxed") {
-        return .Ok((parts[0].clone(), parts[1].clone()))
+    if parts.len() == 2 {
+        return match dkim_canon_mode(parts[0]) {
+            .Ok(head) => match dkim_canon_mode(parts[1]) {
+                .Ok(body) => .Ok((head, body)),
+                .Err(_) => .Err("validation: unknown DKIM canonicalization: ${canon}"),
+            },
+            .Err(_) => .Err("validation: unknown DKIM canonicalization: ${canon}"),
+        }
     }
     .Err("validation: unknown DKIM canonicalization: ${canon}")
 }
 
 // Canonicalize a body (everything after the blank line).
-// mode is "simple" or "relaxed".
-pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
+// mode is the closed DkimCanonMode enum; parse caller text
+// with dkim_canon_mode, which refuses unknown names.
+pub fn dkim_canonicalize_body(body: str, mode: DkimCanonMode) -> str {
     let flat = to_crlf(body)
-    if lower(mode) == "simple" {
+    if match mode { .Simple => true, .Relaxed => false } {
         let lines = flat.split("\r\n")
         let end = lines.len()
         loop {
@@ -835,8 +874,9 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
 
 // Canonicalize one header field given as "Name: value" possibly
 // folded over several lines, without the trailing CRLF.
-pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
-    if lower(mode) == "simple" {
+// mode is the closed DkimCanonMode enum (see body helper).
+pub fn dkim_canonicalize_header(raw: str, mode: DkimCanonMode) -> str {
+    if match mode { .Simple => true, .Relaxed => false } {
         return to_crlf(raw)
     }
     let colon = find_opt(raw, ":", 0)
@@ -963,7 +1003,7 @@ fn count_header(headers: Vec<RawHeader>, name: str) -> u64 {
 // Header hash input: each named header canonicalized + CRLF,
 // bottom-most unused instance first, then the DKIM-Signature
 // header itself (b= empty) with no trailing CRLF.
-fn dkim_header_blob(headers: Vec<RawHeader>, names: Vec<str>, sig_header: str, mode: str) -> str {
+fn dkim_header_blob(headers: Vec<RawHeader>, names: Vec<str>, sig_header: str, mode: DkimCanonMode) -> str {
     let used = Vec.new<bool>()
     for _h in headers { used.push(false) }
     let blob = "".clone()
@@ -1215,7 +1255,7 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         for n in extra { names.push(n.clone()) }
     }
     let bh = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
-    let sig = "DKIM-Signature: v=1; a=${algo}; c=${header_mode}/${body_mode}; d=${config.domain}; s=${config.selector};".clone()
+    let sig = "DKIM-Signature: v=1; a=${algo}; c=${dkim_canon_mode_name(header_mode)}/${dkim_canon_mode_name(body_mode)}; d=${config.domain}; s=${config.selector};".clone()
     if !config.identity.is_empty() {
         let id_at = find_opt(config.identity, "@", 0)
         let id_domain = match id_at {
@@ -1491,7 +1531,13 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
     if seen.contains("l") {
         return .Err("validation: DKIM l= body-length tag is not accepted")
     }
-    let q = lower(dkim_tag(tags, "q"))
+    // q-tag grammar also allows FWS around the slash
+    // ("dns / txt"); trim each side, allowlist the pair.
+    let q_raw = lower(dkim_tag(tags, "q"))
+    let q_parts = q_raw.split("/")
+    let q = if q_parts.len() == 2 {
+        "${q_parts[0].trim()}/${q_parts[1].trim()}"
+    } else { q_raw.clone() }
     if !q.is_empty() && q != "dns/txt" {
         return .Err("validation: unsupported DKIM q= method: ${q}")
     }
