@@ -647,4 +647,4 @@ language.
 
 ## License
 
-MIT for this package's own code. SPDX-License-Identifier: MIT. See LICENSE. NOTICE is not yet present: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (allow_ffi: true) has not been published yet and must land before the first tag; "MIT" above does not by itself describe those dependencies' licenses.
+MIT for this package's own code. SPDX-License-Identifier: MIT. See LICENSE and NOTICE: NOTICE carries third-party attribution for the declared tls / tls.io / tls.awslc dependencies (allow_ffi: true); "MIT" above does not by itself describe those dependencies' licenses.

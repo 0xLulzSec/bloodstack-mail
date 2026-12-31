@@ -1,0 +1,24 @@
+bloodstack-mail (bloodstack_mail)
+Copyright (c) 2026 Bloodstack contributors
+
+SPDX-License-Identifier: MIT
+License text: see LICENSE in this repository. The MIT license covers
+this package's own code only; it does not by itself describe the
+licenses of the third-party dependencies below.
+
+Third-party dependencies (declared in package.blood, pinned in
+package.lock; not vendored in this repository):
+
+- tls, tls.io, tls.awslc 0.1.0 — first-party Blood packages from
+  https://github.com/anomalyco/blood (paths pkg/tls, pkg/tls/io,
+  pkg/tls/awslc), pinned at tag v0.0.28, commit
+  c3b7430d145ebedb7248e0b92a86780d14c8c211. That repository is
+  MIT-licensed: Copyright (c) 2026 Anomaly. The MIT permission notice
+  in that repository's LICENSE applies to those packages.
+  tls.awslc is declared with allow_ffi: true: it binds, via FFI, to
+  the AWS-LC cryptographic library provided by the Blood toolchain /
+  host system. No AWS-LC code is vendored or redistributed in this
+  repository; when a build links AWS-LC, AWS-LC's own license terms
+  (published with AWS-LC by its authors) apply to that library.
+
+Vendored third-party code: none.

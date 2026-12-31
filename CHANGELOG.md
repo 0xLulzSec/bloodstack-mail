@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- NOTICE landed: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (pinned anomalyco/blood v0.0.28, MIT, Copyright (c) 2026 Anomaly; tls.awslc FFI to host AWS-LC, not vendored). Pre-tag NOTICE blocker closed.
+
 ## [0.2.0] - 2027-01-01
 
 - Surface honesty: not Shipped / not production-ready; NOTICE absent (tracked, pre-tag blocker); test count labelled 134 declared (131 + 3 fuzz, 10 env-gated live), no passed count claimed. Historical r4-era "105 tests" entry below is history, not the current count.
