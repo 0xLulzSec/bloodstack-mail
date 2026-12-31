@@ -431,6 +431,62 @@ fn pem_decode(text: str) -> Result<Vec<u8>, str> {
     base64_decode(body)
 }
 
+fn rsa_bit_length(n: Vec<u8>) -> u64 {
+    let bytes = n.clone()
+    loop {
+        if bytes.len() <= 1 || bytes[0] != 0 { break }
+        bytes = bytes.slice(1, bytes.len())
+    }
+    if bytes.is_empty() { return 0 }
+    let top = bytes[0].to_u64()
+    let bits_in_top: u64 = if top >= 128 { 8 } else if top >= 64 { 7 }
+        else if top >= 32 { 6 } else if top >= 16 { 5 } else if top >= 8 { 4 }
+        else if top >= 4 { 3 } else if top >= 2 { 2 } else { 1 }
+    (bytes.len() - 1) * 8 + bits_in_top
+}
+
+// Validate modulus/exponent shape: actual bit length (not byte
+// length, so a ~1017-bit modulus in 128 bytes does not pass as
+// 1024), odd modulus, odd public exponent >= 3 and < modulus.
+fn rsa_validate_key(move key: RsaKey) -> Result<RsaKey, str> {
+    let bits = rsa_bit_length(key.n)
+    if bits < 1024 || bits > 4096 {
+        return .Err("validation: RSA modulus must be 1024 to 4096 bits, got ${bits}")
+    }
+    if key.n[key.n.len() - 1] % 2 == 0 {
+        return .Err("validation: RSA modulus is even")
+    }
+    if key.e.is_empty() || key.e[key.e.len() - 1] % 2 == 0 {
+        return .Err("validation: RSA public exponent must be odd")
+    }
+    let e_val: u64 = 0
+    for b in key.e {
+        e_val = e_val * 256 + b.to_u64()
+        if e_val > 4294967295 { break }
+    }
+    if key.e.len() <= 4 && e_val < 3 {
+        return .Err("validation: RSA public exponent must be at least 3")
+    }
+    if key.e.len() > key.n.len() {
+        return .Err("validation: RSA public exponent exceeds modulus")
+    }
+    .Ok(key)
+}
+
+fn oid_is_rsa_encryption(der: Vec<u8>, alg_start: u64, alg_len: u64) -> bool {
+    // AlgorithmIdentifier content must start with OID
+    // 1.2.840.113549.1.1.1 (rsaEncryption): 06 09 2A 86 48 86 F7 0D 01 01 01
+    let oid: Vec<u8> = [6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1]
+    if alg_len < oid.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= oid.len() { break }
+        if der[alg_start + i] != oid[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
 fn parse_pkcs1_private(der: Vec<u8>) -> Result<RsaKey, str> {
     let (tag, start, _, _) = match der_tlv(der, 0) {
         .Ok(v) => v,
@@ -453,7 +509,7 @@ fn parse_pkcs1_private(der: Vec<u8>) -> Result<RsaKey, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    .Ok(RsaKey { n, e, d })
+    rsa_validate_key(RsaKey { n, e, d })
 }
 
 // RSA private key from PEM (PKCS#1 "RSA PRIVATE KEY" or PKCS#8
@@ -472,7 +528,7 @@ pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    let (second_tag, _, _, p2) = match der_tlv(der, p1) {
+    let (second_tag, alg_start, alg_len, p2) = match der_tlv(der, p1) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -480,6 +536,9 @@ pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
         return parse_pkcs1_private(der)
     }
     if second_tag == 48 {
+        if !oid_is_rsa_encryption(der, alg_start, alg_len) {
+            return .Err("validation: PKCS#8 algorithm is not rsaEncryption")
+        }
         // PKCS#8: version, algorithm identifier, octet string.
         let (oct_tag, oct_start, oct_len, _) = match der_tlv(der, p2) {
             .Ok(v) => v,
@@ -503,7 +562,7 @@ pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
         .Err(m) => return .Err(m.clone()),
     }
     if tag != 48 { return .Err("RSA public key is not a DER sequence") }
-    let (second_tag, _, _, p2) = match der_tlv(der, start) {
+    let (second_tag, alg_start, alg_len, p2) = match der_tlv(der, start) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
@@ -516,9 +575,12 @@ pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        return .Ok(RsaKey { n, e, d: [] })
+        return rsa_validate_key(RsaKey { n, e, d: [] })
     }
     if second_tag == 48 {
+        if !oid_is_rsa_encryption(der, alg_start, alg_len) {
+            return .Err("validation: SPKI algorithm is not rsaEncryption")
+        }
         let (bit_tag, bit_start, bit_len, _) = match der_tlv(der, p2) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
@@ -538,7 +600,7 @@ pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        return .Ok(RsaKey { n, e, d: [] })
+        return rsa_validate_key(RsaKey { n, e, d: [] })
     }
     .Err("unrecognized RSA public key structure")
 }
@@ -627,6 +689,9 @@ pub fn rsa_sign_sha256(private_key_pem: str, data: Vec<u8>) -> Result<Vec<u8>, s
         .Err(m) => return .Err(m.clone()),
     }
     if key.d.is_empty() { return .Err("RSA key has no private exponent") }
+    if rsa_bit_length(key.n) < 2048 {
+        return .Err("validation: refusing to sign with an RSA key below 2048 bits")
+    }
     let em = match pkcs1_em(sha256_vec(data), key.n.len()) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -846,9 +911,24 @@ fn ed25519_seed_from_key(text: str) -> Result<Vec<u8>, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        let (_, _, _, p2) = match der_tlv(der, p1) {
+        let (alg_tag, alg_start, alg_len, p2) = match der_tlv(der, p1) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
+        }
+        // OID 1.3.101.112 (Ed25519): 06 03 2B 65 70. An X25519
+        // key (1.3.101.110) must not be read as an Ed25519 seed.
+        let ed_oid: Vec<u8> = [6, 3, 43, 101, 112]
+        let oid_ok = alg_tag == 48 && alg_len >= ed_oid.len()
+        if oid_ok {
+            let oi: u64 = 0
+            loop {
+                if oi >= ed_oid.len() { break }
+                if der[alg_start + oi] != ed_oid[oi] { oid_ok = false }
+                oi = oi + 1
+            }
+        }
+        if !oid_ok {
+            return .Err("validation: PKCS#8 algorithm is not Ed25519")
         }
         let (oct_tag, oct_start, oct_len, _) = match der_tlv(der, p2) {
             .Ok(v) => v,
@@ -995,7 +1075,16 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         return .Err("DKIM signed headers must include from")
     }
     if config.oversign_from {
-        names.push("from")
+        // Oversign every signed singleton header, not just From:
+        // a second Subject/To/Date/... added in transit then
+        // breaks the signature instead of being displayed.
+        let singletons: Vec<str> = ["from", "to", "cc", "reply-to", "subject",
+            "date", "message-id", "mime-version", "content-type"]
+        let extra = Vec.new<str>()
+        for n in names {
+            if singletons.contains(n) { extra.push(n.clone()) }
+        }
+        for n in extra { names.push(n.clone()) }
     }
     let bh = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
     let sig = "DKIM-Signature: v=1; a=${algo}; c=${header_mode}/${body_mode}; d=${config.domain}; s=${config.selector};".clone()
@@ -1049,6 +1138,55 @@ fn dkim_tag(tags: Vec<(str, str)>, name: str) -> str {
     "".clone()
 }
 
+pub struct DkimVerifyResult {
+    valid: bool = false,
+    domain: str = "",
+    selector: str = "",
+    identity: str = "",
+    // True when the From header domain equals d= or is a
+    // subdomain of it (relaxed alignment). Ok(true) from
+    // dkim_verify alone never proves the From is authentic:
+    // check this (and expiry) or use DMARC evaluation.
+    aligned_from: bool = false,
+    expired: bool = false,
+}
+
+fn dkim_domain_ok(d: str) -> bool {
+    if d.is_empty() || d.len() > 253 || has_ctl(d) || d.contains(" ")
+        || d.contains(";") || d.contains("@") || !d.contains(".") {
+        return false
+    }
+    for label in d.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45
+            if !ok { return false }
+            i = i + 1
+        }
+    }
+    true
+}
+
+fn dkim_parse_u64_tag(tags: Vec<(str, str)>, name: str) -> Result<u64, str> {
+    let v = dkim_tag(tags, name)
+    if v.is_empty() { return .Ok(0) }
+    let i: u64 = 0
+    loop {
+        if i >= v.len() { break }
+        let b = v.byte(i)
+        if b < 48 || b > 57 {
+            return .Err("validation: DKIM ${name}= is not a number")
+        }
+        i = i + 1
+    }
+    try { .Ok(std.num.parse_u64(v)?) } catch { _ => .Err("validation: DKIM ${name}= is not a number") }
+}
+
 // Verify the first DKIM-Signature header against a public key as
 // published in DNS p= (base64 SPKI for RSA, base64 raw 32-byte
 // key for Ed25519; PEM also accepted for RSA). Returns Ok(false)
@@ -1056,6 +1194,15 @@ fn dkim_tag(tags: Vec<(str, str)>, name: str) -> str {
 // malformed signature or key. This checks one signature only;
 // DMARC alignment and DNS lookup are the caller's job.
 pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
+    match dkim_verify_detailed(mime, public_key, 0) {
+        .Ok(r) => .Ok(r.valid),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// now_secs = 0 skips the expiry check (caller has no clock);
+// with a clock, x= in the past yields valid=false, expired=true.
+pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result<DkimVerifyResult, str> {
     let flat = to_crlf(mime)
     let (headers, body) = split_message(flat)
     let sig_raw = "".clone()
@@ -1066,7 +1213,87 @@ pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
     let colon = find_opt(sig_raw, ":", 0) ?? 0
     let unfolded = sig_raw[colon + 1..sig_raw.len()].clone().replace("\r\n", " ")
     let tags = dkim_parse_tags(unfolded)
+    // Duplicate tags are ambiguous (first-vs-last parser
+    // disagreement): refuse. l= (body length limit) is refused
+    // outright: it lets appended content ride a valid signature.
+    let seen = Vec.new<str>()
+    for t in tags {
+        if seen.contains(t.0) {
+            return .Err("validation: duplicate DKIM tag ${t.0}=")
+        }
+        seen.push(t.0.clone())
+    }
+    if seen.contains("l") {
+        return .Err("validation: DKIM l= body-length tag is not accepted")
+    }
+    let q = lower(dkim_tag(tags, "q"))
+    if !q.is_empty() && q != "dns/txt" {
+        return .Err("validation: unsupported DKIM q= method: ${q}")
+    }
     if dkim_tag(tags, "v") != "1" { return .Err("unsupported DKIM version") }
+    let domain = lower(dkim_tag(tags, "d"))
+    if !dkim_domain_ok(domain) {
+        return .Err("validation: DKIM d= is missing or not a domain")
+    }
+    let selector = dkim_tag(tags, "s")
+    if selector.is_empty() || !is_token(selector) {
+        return .Err("validation: DKIM s= is missing or invalid")
+    }
+    let identity = lower(dkim_tag(tags, "i"))
+    if !identity.is_empty() {
+        let at = find_opt(identity, "@", 0)
+        if at is .None {
+            return .Err("validation: DKIM i= has no @domain")
+        }
+        let i_domain = identity[(at ?? 0) + 1..identity.len()].clone()
+        if i_domain != domain && !i_domain.ends_with(".${domain}") {
+            return .Err("validation: DKIM i= domain is not within d=")
+        }
+    }
+    let t_stamp = match dkim_parse_u64_tag(tags, "t") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let x_stamp = match dkim_parse_u64_tag(tags, "x") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if x_stamp > 0 && t_stamp > 0 && x_stamp < t_stamp {
+        return .Err("validation: DKIM x= precedes t=")
+    }
+    let result = DkimVerifyResult {
+        valid: false, domain: domain.clone(), selector: selector.clone(),
+        identity: identity.clone(), aligned_from: false, expired: false,
+    }
+    // Relaxed From alignment against d=.
+    for h in headers {
+        if h.name == "from" {
+            let raw = lower(h.raw)
+            let at = find_opt(raw, "@", 0)
+            if at is .Some(i) {
+                let rest = raw[i + 1..raw.len()].clone()
+                let from_domain = "".clone()
+                let j: u64 = 0
+                loop {
+                    if j >= rest.len() { break }
+                    let b = rest.byte(j)
+                    let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+                        || b == 45 || b == 46
+                    if !ok { break }
+                    from_domain.push(rest[j..j + 1])
+                    j = j + 1
+                }
+                if from_domain == domain || from_domain.ends_with(".${domain}") {
+                    result.aligned_from = true
+                }
+            }
+            break
+        }
+    }
+    if x_stamp > 0 && now_secs > 0 && now_secs > x_stamp {
+        result.expired = true
+        return .Ok(result)
+    }
     let algo = lower(dkim_tag(tags, "a"))
     if algo != "rsa-sha256" && algo != "ed25519-sha256" {
         return .Err("unsupported DKIM algorithm: ${algo}")
@@ -1085,11 +1312,11 @@ pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
     }
     let bh = dkim_tag(tags, "bh").replace(" ", "").replace("\t", "")
     let body_hash = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
-    if bh != body_hash { return .Ok(false) }
+    if bh != body_hash { return .Ok(result) }
     let b_value = dkim_tag(tags, "b").replace(" ", "").replace("\t", "")
     let signature = match base64_decode(b_value) {
         .Ok(v) => v,
-        .Err(_) => return .Ok(false),
+        .Err(_) => return .Ok(result),
     }
     // Rebuild the signature header with b= emptied: cut the raw
     // header at the b= tag value, keeping everything before it.
@@ -1108,7 +1335,10 @@ pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
     }
     let blob = dkim_header_blob(rest, names, sig_empty, header_mode)
     if algo == "rsa-sha256" {
-        return rsa_verify_sha256(public_key, std.bytes.of_str(blob), signature)
+        match rsa_verify_sha256(public_key, std.bytes.of_str(blob), signature) {
+            .Ok(v) => { result.valid = v; return .Ok(result) }
+            .Err(m) => return .Err(m.clone()),
+        }
     }
     let public = match base64_decode(public_key.trim()) {
         .Ok(v) => v,
@@ -1117,9 +1347,10 @@ pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
     if public.len() != 32 {
         return .Err("Ed25519 public key must be 32 bytes, got ${public.len()}")
     }
-    if signature.len() != 64 { return .Ok(false) }
+    if signature.len() != 64 { return .Ok(result) }
     let digest = sha256_vec(std.bytes.of_str(blob))
-    .Ok(std.crypto.ed25519_verify_bytes(seed_array(public), digest, signature) is .Valid)
+    result.valid = std.crypto.ed25519_verify_bytes(seed_array(public), digest, signature) is .Valid
+    .Ok(result)
 }
 
 fn dkim_empty_b(sig_raw: str) -> str {

@@ -703,7 +703,7 @@ test "dkim ed25519 sign and verify" {
     }
     let signed = ok_str(dkim_sign(mime, config))
     assert signed.starts_with("DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=ed1;")
-    assert signed.contains("h=from:to:subject:date:message-id:mime-version:content-type:from;")
+    assert signed.contains("h=from:to:subject:date:message-id:mime-version:content-type:from:to:subject:date:message-id:mime-version:content-type;")
     let record = ok_str(dkim_dns_record(config))
     assert record.starts_with("v=DKIM1; k=ed25519; p=")
     let public = record[record.len() - 44..record.len()].clone()
@@ -1059,16 +1059,14 @@ test "mock enforces size 8bitmime and auth advertisement" {
     ]
     let r = run_mock(config, sample(), small)
     assert match r { .Err(m) => m.contains("SIZE"), .Ok(_) => false }
-    // 8-bit attachment filename without 8BITMIME: refused.
+    // Non-ASCII attachment filename travels as RFC 2231
+    // filename*=UTF-8''... so the wire is 7-bit and no 8BITMIME
+    // is needed for it.
     let msg8 = sample()
     msg8.attachments = [attachment("café.txt", "text/plain", std.bytes.of_str("x"))]
-    let no8: Vec<str> = [
-        "220 ready\r\n",
-        "250-localhost\r\n250 SIZE 10485760\r\n",
-    ]
-    let r8 = run_mock(config, msg8, no8)
-    assert match r8 { .Err(m) => m.contains("8BITMIME"), .Ok(_) => false }
-    // With 8BITMIME and SIZE offered, both parameters are declared.
+    let mime8 = ok_str(build_mime(msg8))
+    assert mime8.contains("filename*=UTF-8''caf%C3%A9.txt")
+    assert !mime_needs_8bitmime(mime8)
     let with8: Vec<str> = [
         "220 ready\r\n",
         "250-localhost\r\n250-8BITMIME\r\n250 SIZE 10485760\r\n",
@@ -1078,7 +1076,6 @@ test "mock enforces size 8bitmime and auth advertisement" {
     let sent = match sent_r { .Ok(v) => v, .Err(_) => [] }
     assert sent.len() == 6
     assert sent[1].starts_with("MAIL FROM:<ana@example.com> SIZE=")
-    assert sent[1].contains("BODY=8BITMIME")
     // Credentials are not sent when AUTH was not advertised.
     let auth_config = Config {
         host: "127.0.0.1", helo: "example.com", tls: "plain",
@@ -1207,4 +1204,316 @@ test "read timeout against silent server (env gated)" {
             }
         }
     }
+}
+
+test "write timeout when server stops reading (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let port_text: str = std.sys.Env.var("MAIL_TEST_WRITE_TIMEOUT_PORT") ?? ""
+        if !port_text.is_empty() {
+            let port = try { std.num.parse_u64(port_text)? } catch { _ => 0 }
+            let config = Config {
+                host: "127.0.0.1", port, helo: "example.com",
+                tls: "plain", auth: "none",
+                connect_timeout_ms: 2000, read_timeout_ms: 5000, write_timeout_ms: 500,
+            }
+            let big = "A".clone()
+            let doublings: u64 = 0
+            loop {
+                if doublings >= 23 { break }
+                big.push(big.clone())
+                doublings = doublings + 1
+            }
+            let msg = sample()
+            msg.attachments = [attachment("big.bin", "application/octet-stream", std.bytes.of_str(big))]
+            let start = std.sys.Clock.wall().ns
+            let result = send(config, msg)
+            let elapsed_ms = (std.sys.Clock.wall().ns - start) / 1000000
+            match result { .Ok(v) => std.sys.Stdio.write_out("write-timeout ok: ${v}\n")?, .Err(m) => std.sys.Stdio.write_out("write-timeout err: ${m} after ${elapsed_ms} ms\n")? }
+            assert match result { .Err(m) => m.contains("write timed out"), .Ok(_) => false }
+            assert elapsed_ms < 20000
+        }
+    }
+}
+
+test "negative transport utf8 split and invalid bytes" {
+    // é = C3 A9 split across chunks: held, then completed intact.
+    let first = transport_decode_chunk([], [104u8, 195])
+    assert match first { .Ok((t, rest)) => t == "h" && rest.len() == 1, .Err(_) => false }
+    let pending = match first { .Ok((_, rest)) => rest, .Err(_) => [] }
+    let second = transport_decode_chunk(pending, [169u8, 33])
+    assert match second { .Ok((t, rest)) => t == "é!" && rest.is_empty(), .Err(_) => false }
+    // Invalid byte, overlong form and surrogate are protocol
+    // errors, never a silently dropped chunk.
+    assert transport_decode_chunk([], [255u8]) is .Err(m) && mail_error_category(m) == "protocol"
+    assert transport_decode_chunk([], [192u8, 128]) is .Err(_)
+    assert transport_decode_chunk([], [237u8, 160, 128]) is .Err(_)
+    assert transport_decode_chunk([], [195u8, 40]) is .Err(_)
+}
+
+test "negative smtp reply strict framing" {
+    // Extra reply in the same buffer (pre-STARTTLS injection).
+    assert parse_reply("220 go\r\n250 inject\r\n") is .Err(m) && mail_error_category(m) == "protocol"
+    // Mixed codes in one multiline reply.
+    assert parse_reply("250-a\r\n251 b\r\n") is .Err(_)
+    // Ends on continuation, bad separator, non-reply line.
+    assert parse_reply("250-more\r\n") is .Err(_)
+    assert parse_reply("250xbad\r\n") is .Err(_)
+    assert parse_reply("garbage\r\n") is .Err(_)
+    assert parse_reply("250 ok\r\ngarbage\r\n") is .Err(_)
+    // smtp_reply_end consumes exactly one reply, leaving the rest.
+    let buf = "220 go\r\n250 next\r\n"
+    assert match smtp_reply_end(buf) { .Some(end) => buf[end..buf.len()] == "250 next\r\n", .None => false }
+    assert smtp_reply_end("250-more\r\n") is .None
+    assert parse_reply("250-a\r\n250 b\r\n") is .Ok(v) && v.code == 250
+}
+
+test "negative plain credentials only loopback" {
+    assert is_loopback_host("127.0.0.1") && is_loopback_host("127.5.6.7")
+    assert is_loopback_host("localhost") && is_loopback_host("::1")
+    assert !is_loopback_host("smtp.example.com") && !is_loopback_host("127.999.0.1")
+    assert !is_loopback_host("192.168.1.1") && !is_loopback_host("localhost.evil.com")
+    let remote = Config {
+        host: "smtp.example.com", tls: "plain", auth: "auto",
+        username: "ana@example.com", password: "secret",
+    }
+    assert validate_config(remote) is .Err(m) && mail_error_category(m) == "config"
+    let remote_token = Config {
+        host: "smtp.example.com", tls: "plain", auth: "xoauth2",
+        username: "ana@example.com", oauth_token: "tok",
+    }
+    assert validate_config(remote_token) is .Err(_)
+    let allowed = Config {
+        host: "smtp.example.com", tls: "plain", auth: "auto",
+        username: "ana@example.com", password: "secret",
+        allow_insecure_plain: true,
+    }
+    assert validate_config(allowed) is .Ok(_)
+    let local = Config {
+        host: "127.0.0.1", tls: "plain", auth: "auto",
+        username: "ana@example.com", password: "secret",
+    }
+    assert validate_config(local) is .Ok(_)
+    let iremote = ImapConfig {
+        host: "imap.example.com", tls: "plain",
+        username: "ana@example.com", oauth_token: "tok",
+    }
+    assert validate_imap_config(iremote) is .Err(_)
+    let ilocal = ImapConfig {
+        host: "127.0.0.1", tls: "plain",
+        username: "ana@example.com", password: "secret",
+    }
+    assert validate_imap_config(ilocal) is .Ok(_)
+}
+
+test "negative oauth token no password downgrade" {
+    assert choose_auth_token("auto", ["PLAIN"], true) is .Err(m) && mail_error_category(m) == "auth"
+    assert choose_auth_token("auto", ["LOGIN", "CRAM-MD5"], true) is .Err(_)
+    assert match choose_auth_token_fallback("auto", ["PLAIN"], true, true) {
+        .Ok(v) => v == "plain", .Err(_) => false,
+    }
+    // Explicit password mechanism is the caller's choice.
+    assert match choose_auth_token("plain", ["PLAIN"], true) {
+        .Ok(v) => v == "plain", .Err(_) => false,
+    }
+    // Mock: token+password, server hides OAuth2 -> Err before AUTH.
+    let config = Config {
+        host: "smtp.example.com", helo: "example.com", tls: "starttls",
+        auth: "auto", username: "ana@example.com",
+        password: "secret", oauth_token: "tok",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n",
+        "220 go tls\r\n",
+        "250-smtp.example.com\r\n250 AUTH PLAIN\r\n",
+    ]
+    assert run_mock(config, sample(), replies) is .Err(m) && m.contains("refusing password fallback")
+}
+
+test "negative mime boundary collision and budgets" {
+    let msg = sample()
+    msg.boundary = "evilb".clone()
+    msg.text = "hello\r\n--evilb-mixed\r\nforged part".clone()
+    msg.attachments = [attachment("a.txt", "text/plain", std.bytes.of_str("x"))]
+    assert validate_message(msg) is .Err(_)
+    assert build_mime(msg) is .Err(_)
+    // Attachment / header count budgets.
+    let many_att = sample()
+    let i: u64 = 0
+    loop {
+        if i > MAX_ATTACHMENTS { break }
+        many_att.attachments.push(attachment("a${i}.txt", "text/plain", []))
+        i = i + 1
+    }
+    assert validate_message(many_att) is .Err(m) && mail_error_category(m) == "budget"
+    let many_hdr = sample()
+    let j: u64 = 0
+    loop {
+        if j > MAX_CUSTOM_HEADERS { break }
+        many_hdr.headers.push(("X-H-${j}", "v"))
+        j = j + 1
+    }
+    assert validate_message(many_hdr) is .Err(m) && mail_error_category(m) == "budget"
+    // Batch budget.
+    let batch = Vec.new<Message>()
+    let k: u64 = 0
+    loop {
+        if k > MAX_BATCH_MESSAGES { break }
+        batch.push(sample())
+        k = k + 1
+    }
+    assert run_mock_many(Config { host: "127.0.0.1", tls: "plain", auth: "none" }, batch, []) is .Err(m)
+        && mail_error_category(m) == "budget"
+}
+
+test "negative header reserved bidi tab and folding" {
+    for name in ["Sender", "Resent-From", "List-Unsubscribe", "ARC-Seal", "Authentication-Results"] {
+        let msg = sample()
+        msg.headers = [(name, "evil@example.com")]
+        assert validate_message(msg) is .Err(_)
+    }
+    let bidi = sample()
+    bidi.from = named("Ana\u{202e}moc.elpmaxe", "ana@example.com")
+    assert validate_message(bidi) is .Err(_)
+    let bidi_subject = sample()
+    bidi_subject.subject = "Hi\u{202e} there".clone()
+    assert validate_message(bidi_subject) is .Err(_)
+    let tab_subject = sample()
+    tab_subject.subject = "Hi\tthere".clone()
+    assert validate_message(tab_subject) is .Err(_)
+    assert !valid_flag("\\Seen\t\\Deleted")
+    assert valid_flag("\\Seen")
+    // Long non-ASCII subject: encoded-words <= 75 chars.
+    let long_subject = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        long_subject.push("é")
+        i = i + 1
+    }
+    let encoded = encode_header(long_subject)
+    for line in encoded.split("\r\n") {
+        assert line.trim().len() <= 75
+    }
+    assert decode_header(encoded) == long_subject
+    // Long ASCII subject folds to <= 78 columns.
+    let msg = sample()
+    msg.subject = "word word word word word word word word word word word word word word word".clone()
+    let mime = ok_str(build_mime(msg))
+    for line in mime.split("\r\n") {
+        if line.starts_with("Subject:") || line.starts_with(" word") {
+            assert line.len() <= 78
+        }
+    }
+    // Decoded header cannot smuggle CRLF back out.
+    let evil_word = "=?UTF-8?B?${base64_text("x\r\nBcc: evil@example.com")}?="
+    assert !decode_header(evil_word).contains("\r")
+    assert !decode_header(evil_word).contains("\n")
+}
+
+test "negative base64 canonical padding" {
+    assert base64_decode("aGVsbG8=garbage") is .Err(_)
+    assert base64_decode("aGVsbG8===") is .Err(_)
+    assert base64_decode("Zh==") is .Err(_)
+    assert base64_decode("aGVsbG8=") is .Ok(_)
+    assert base64_decode("aGVsbG8") is .Ok(_)
+}
+
+test "negative imap seq criteria structure header" {
+    assert !imap_valid_seq_set("0")
+    assert !imap_valid_seq_set("1:0")
+    assert !imap_valid_seq_set("9999999999")
+    assert imap_valid_seq_set("1:*") && imap_valid_seq_set("*")
+    let big_set = "1".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        big_set.push(",1")
+        i = i + 1
+    }
+    assert !imap_valid_seq_set(big_set)
+    assert !imap_valid_criteria("FROM \"unterminated")
+    assert !imap_valid_criteria("(UNSEEN")
+    assert imap_valid_criteria("(UNSEEN FROM \"ana@example.com\")")
+    // Builder escapes quotes so user text cannot widen search.
+    let crit = ok_str(imap_search_criterion("FROM", "x\" OR ALL \""))
+    assert crit == "FROM \"x\\\" OR ALL \\\"\""
+    assert imap_search_criterion("OR", "ALL") is .Err(_)
+    assert imap_search_criterion("SUBJECT", "a\r\nLOGOUT") is .Err(_)
+    // Deep BODYSTRUCTURE: explicit budget error, no crash.
+    let deep = "".clone()
+    let j: u64 = 0
+    loop {
+        if j >= 10000 { break }
+        deep.push("(")
+        j = j + 1
+    }
+    assert imap_parse_structure_checked(deep) is .Err(m) && mail_error_category(m) == "budget"
+    assert imap_parse_structure(deep).is_empty()
+    // Traversal filename from BODYSTRUCTURE is basename-only.
+    let structure = "(\"application\" \"octet-stream\" (\"name\" \"../../etc/passwd\") NIL NIL \"base64\" 10 NIL (\"attachment\" (\"filename\" \"../../etc/passwd\")) NIL)"
+    let parts = imap_parse_structure(structure)
+    assert parts.len() == 1 && parts[0].filename == "passwd"
+    // Duplicate singleton header is explicit ambiguity.
+    let headers = "From: a@example.com\r\nFrom: b@example.com\r\nSubject: hi\r\n"
+    assert imap_header_value_checked(headers, "From") is .Err(_)
+    assert match imap_header_value_checked(headers, "Subject") {
+        .Ok(v) => v == "hi", .Err(_) => false,
+    }
+}
+
+test "negative dkim strict tags alignment expiry oversign" {
+    let mime = ok_str(build_mime(sample()))
+    let config = DkimConfig {
+        domain: "other.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, config))
+    let record = ok_str(dkim_dns_record(config))
+    let public = record[record.len() - 44..record.len()].clone()
+    // Valid signature, but d=other.com does not align with
+    // From ana@example.com: caller must not treat as authentic.
+    assert match dkim_verify_detailed(signed, public, 1700000100) {
+        .Ok(r) => r.valid && !r.aligned_from && r.domain == "other.com",
+        .Err(_) => false,
+    }
+    // Second Subject added in transit breaks oversigned verify.
+    let injected = signed.replace("Subject: Hello", "Subject: Hello\r\nSubject: Forged")
+    assert match dkim_verify(injected, public) { .Ok(v) => !v, .Err(_) => false }
+    // Duplicate tag and l= are refused.
+    let dup = signed.replace("d=other.com;", "d=other.com; d=evil.com;")
+    assert dkim_verify(dup, public) is .Err(_)
+    let with_l = signed.replace("d=other.com;", "d=other.com; l=10;")
+    assert dkim_verify(with_l, public) is .Err(_)
+    // Expired signature.
+    let exp_config = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000, expires: 1700003600,
+    }
+    let exp_signed = ok_str(dkim_sign(mime, exp_config))
+    assert match dkim_verify_detailed(exp_signed, public, 1700010000) {
+        .Ok(r) => !r.valid && r.expired && r.aligned_from,
+        .Err(_) => false,
+    }
+    // Garbage after b= padding is refused by strict base64
+    // (signature does not verify, never silently accepted).
+    let garbage = "${signed.trim()}garbage\r\n"
+    assert match dkim_verify(garbage, public) { .Ok(v) => !v, .Err(_) => true }
+}
+
+test "outbox classification stable message id taxonomy" {
+    assert classify_smtp_code(250) == "sent"
+    assert classify_smtp_code(450) == "retryable"
+    assert classify_smtp_code(550) == "permanent"
+    assert classify_smtp_failure(true, 0) == "unknown"
+    assert classify_smtp_failure(false, 0) == "retryable"
+    let a = stable_message_id("order-42", "ana@example.com")
+    let b = stable_message_id("order-42", "ana@example.com")
+    assert a == b && a.ends_with("@example.com>")
+    assert stable_message_id("order-43", "ana@example.com") != a
+    assert mail_error_category("tls: handshake failed") == "tls"
+    assert mail_error_category("something else") == "unknown"
+    assert sanitize_wire_text("a\r\nb\u{202e}c") == "a b c"
+    // TLS seed errors carry the tls category; no fallback seed.
+    assert tls_seed_from_entropy([]) is .Err(m) && mail_error_category(m) == "tls"
 }

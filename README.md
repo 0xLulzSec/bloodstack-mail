@@ -88,10 +88,26 @@ returns the server's final `250` text.
 | `dkim_canonicalization` | `relaxed/relaxed` | or `simple/simple`, or a mix |
 | `tls_server_name` | host | SNI and certificate name override |
 | `tls_root_pem` | system roots | path to a PEM trust anchor file |
+| `connect_timeout_ms` | `10000` | bound on each connect attempt, per resolved address |
+| `read_timeout_ms` | `30000` | bound on waiting for the next chunk of a reply, and on the TLS handshake |
+| `write_timeout_ms` | `30000` | bound on waiting for a write to make progress |
 
 With `tls: "starttls"` the client refuses to continue when the server
 does not offer STARTTLS, and credentials are never sent on a connection
-that was supposed to be encrypted but is not.
+that was supposed to be encrypted but is not. The TLS handshake seed
+is 32 fresh bytes from the operating system's random source on every
+connection; if that source fails, the connection is refused rather
+than seeded from anything predictable. EHLO extensions are parsed
+and enforced: STARTTLS as above, AUTH mechanisms only as advertised
+(including the legacy `AUTH=PLAIN` spelling), the advertised `SIZE`
+limit checked against the built message before `MAIL FROM` (which
+then declares `SIZE=`), and 8-bit message data refused unless
+`8BITMIME` was offered (declared as `BODY=8BITMIME`). A malformed
+`SIZE` value is an error, never read as unlimited. Timeout values
+must be 1..600000 ms; zero is rejected rather than meaning "wait
+forever", and a timed-out connect, read or write surfaces as an
+error naming the timeout. The same three timeout fields exist on
+`ImapConfig` with the same meaning.
 
 ## Messages
 
@@ -107,8 +123,15 @@ that was supposed to be encrypted but is not.
   and display names use RFC 2047 encoded-words.
 - Bcc addresses receive the mail through the envelope and never appear
   in headers.
-- Addresses, subjects and header values are checked before sending;
-  newline injection is rejected with an error, never sanitized silently.
+- Every header-bound field is checked before sending: From, To, Cc,
+  Bcc and Reply-To (display name and address), subject, date,
+  message-id, custom headers, attachment filename, content type and
+  Content-ID, and the MIME boundary. CR, LF, NUL and other control
+  bytes are rejected with an error, never sanitized silently.
+  Custom headers may not override a header the builder owns (From,
+  To, Bcc, Subject, Content-Type, DKIM-Signature, and friends),
+  attachment content types are a plain `type/subtype` pair, and a
+  caller-supplied `message_id` uses the `<...>` form.
 
 Build the wire format without sending:
 
@@ -237,8 +260,9 @@ names, and credentials is rejected before anything is sent.
 IMAP configuration (`ImapConfig`): `host`, `port` (default 993),
 `username`, `password`, `tls` (`"implicit"` by default, `"starttls"`
 for a required upgrade after the greeting, or `"plain"` for local
-servers), `tls_server_name`, and `tls_root_pem`, with the same
-meaning as the SMTP fields above. With `tls: "starttls"` the client
+servers), `tls_server_name`, `tls_root_pem`, and the three
+`*_timeout_ms` fields, with the same meaning as the SMTP fields
+above. With `tls: "starttls"` the client
 refuses to continue when STARTTLS is not advertised, capabilities
 are re-read after the upgrade, and LOGIN is refused on an
 unencrypted connection when the server advertises `LOGINDISABLED`.
@@ -296,7 +320,10 @@ literals are not accepted.
 
 The dialogue is also available as pure functions, handy for tests and
 custom transports: `parse_reply`, `capabilities`, `has_capability`,
-`auth_mechanisms`, `choose_auth` / `choose_auth_token`, the `*_cmd`
+`auth_mechanisms`, `smtp_capabilities` / `parse_capabilities`
+(parsed STARTTLS, AUTH, SIZE and 8BITMIME), `check_smtp_limits`,
+`mail_from_cmd_for`, `validate_message`, `validate_config` /
+`validate_imap_config`, `choose_auth` / `choose_auth_token`, the `*_cmd`
 builders, `dot_stuff`, `base64_wrapped`, `base64_decode`,
 `encode_header` / `decode_header`, `format_date`, `xoauth2_response`,
 `oauthbearer_response`, `cram_md5_response`, `md5_bytes`,
@@ -344,12 +371,17 @@ pair.
 - Plain mode exists for local relays; use STARTTLS or implicit TLS
   anywhere else. Credentials and OAuth2 tokens are never sent on a
   connection that was supposed to be encrypted but is not.
+- SMTP AUTH runs only when the server advertised the mechanism in
+  its EHLO reply, so a HELO-only server cannot be authenticated to.
+  Read and write timeouts bound waiting without progress: a peer
+  that keeps trickling bytes can hold a reply open, bounded by the
+  reply and response size caps.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 60 tests, including deterministic SMTP/IMAP parser
+blood test    # 61 tests, including deterministic SMTP/IMAP parser
               # fuzz and reply/message budget caps (fuzz_tests.blood);
               # the live tests are env-gated, see tests.blood
 cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues

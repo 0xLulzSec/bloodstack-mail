@@ -5,7 +5,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- Library shape for registry listing (bloodbank): removed `entry` from the
+- Library shape for registry listing: removed `entry` from the
   library manifest, declared the smallest true `caps` set (`[.Fs, .Net, .Random]`, covering
   the `tls` dependency grants),
   moved the example program to the `examples/` workspace member, and pinned
@@ -13,6 +13,16 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Added
 
+- Hardened transport and message building: the TLS handshake seed
+  is fresh operating-system entropy per connection, refused when
+  unavailable; header injection (CR, LF, NUL and other control
+  bytes) is rejected on every header-bound field, including
+  display names, Date, Message-ID, custom headers and attachment
+  headers; EHLO extensions (STARTTLS, AUTH mechanisms, SIZE,
+  8BITMIME) are parsed and enforced before MAIL FROM; and
+  connect, read and write timeouts are configurable on both
+  configs (`connect_timeout_ms`, `read_timeout_ms`,
+  `write_timeout_ms`), with negative tests for each.
 - IMAP client: LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and
   UID SEARCH, FETCH and UID FETCH (headers, body, full message,
   envelope, body structure), APPEND, STORE and UID STORE, COPY/MOVE
