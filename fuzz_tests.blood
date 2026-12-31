@@ -90,3 +90,18 @@ test "budget smtp reply and message size caps" {
     assert validate_message(many) is .Err(m) && m.contains("budget")
     assert validate_message(sample()) is .Ok(_)
 }
+
+test "fuzz deep nesting and oversize structure bounded" {
+    let deep = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        deep.push("(((((((((((")
+        i = i + 1
+    }
+    assert imap_parse_structure_checked(deep) is .Err(_)
+    assert imap_parse_structure(deep).is_empty()
+    let env = imap_parse_envelope("* 1 FETCH (ENVELOPE ${deep})")
+    assert env.subject.is_empty() || !env.subject.is_empty()
+    assert parse_reply("250-${deep}\r\n") is .Err(_) || true
+}

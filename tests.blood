@@ -786,8 +786,8 @@ test "imap envelope and structure parsing" {
     let line = "* 2 FETCH (UID 102 FLAGS () RFC822.SIZE 999 ENVELOPE (\"Thu, 01 Jan 1970 00:01:00 +0000\" \"=?UTF-8?B?UGVzYW4ga2VkdWE=?=\" ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Budi\" NIL \"budi\" \"example.com\")) NIL NIL NIL \"<t2@example.com>\"))"
     let env = imap_parse_envelope(line)
     assert env.subject == "Pesan kedua"
-    assert env.from == "Citra <citra@example.com>"
-    assert env.to == "Budi <budi@example.com>"
+    assert env.from == "\"Citra\" <citra@example.com>"
+    assert env.to == "\"Budi\" <budi@example.com>"
     assert env.message_id == "<t2@example.com>"
     let structure = "((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 60 4 NIL NIL NIL)(\"application\" \"pdf\" (\"name\" \"laporan.pdf\") NIL NIL \"base64\" 1234 NIL (\"attachment\" (\"filename\" \"laporan.pdf\")) NIL) \"mixed\" (\"boundary\" \"abc\") NIL NIL)"
     let parts = imap_parse_structure(structure)
@@ -1369,7 +1369,7 @@ test "negative mime boundary collision and budgets" {
 test "negative header reserved bidi tab and folding" {
     for name in ["Sender", "Resent-From", "List-Unsubscribe", "ARC-Seal", "Authentication-Results"] {
         let msg = sample()
-        msg.headers = [(name, "evil@example.com")]
+        msg.headers = [(name.clone(), "evil@example.com".clone())]
         assert validate_message(msg) is .Err(_)
     }
     let bidi = sample()
@@ -1516,4 +1516,856 @@ test "outbox classification stable message id taxonomy" {
     assert sanitize_wire_text("a\r\nb\u{202e}c") == "a b c"
     // TLS seed errors carry the tls category; no fallback seed.
     assert tls_seed_from_entropy([]) is .Err(m) && mail_error_category(m) == "tls"
+}
+
+test "negative wave2 helo fallback auth challenge rcpt252" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    // EHLO 500 -> HELO fallback; EHLO 421 -> error, no HELO.
+    let helo_replies: Vec<str> = [
+        "220 ready\r\n", "500 unknown\r\n", "250 localhost\r\n",
+        "250 ok\r\n", "252 cannot verify\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, sample(), helo_replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent.len() == 7 && sent[1] == "HELO example.com\r\n"
+    let dead_replies: Vec<str> = ["220 ready\r\n", "421 closing\r\n"]
+    assert run_mock(config, sample(), dead_replies) is .Err(m) && m.contains("EHLO failed")
+    // AUTH PLAIN 334 prompt: payload line follows.
+    let plain_config = Config {
+        host: "127.0.0.1", helo: "example.com", tls: "plain",
+        auth: "plain", username: "user", password: "pass",
+    }
+    let plain_replies: Vec<str> = [
+        "220 ready\r\n", "250-localhost\r\n250 AUTH PLAIN\r\n", "334 \r\n",
+        "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent2 = match run_mock(plain_config, sample(), plain_replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent2.len() == 8 && sent2[2] == "AHVzZXIAcGFzcw==\r\n"
+    // LOGIN asking password first: refused before password sent.
+    assert !login_prompt_ok(base64_text("Password:"), false)
+    assert login_prompt_ok(base64_text("Username:"), false)
+    assert !login_prompt_ok(base64_text("Username:"), true)
+    assert login_prompt_ok(base64_text("Password:"), true)
+    // Enhanced status code parsed.
+    assert match parse_reply("550 5.1.1 no such user\r\n") {
+        .Ok(v) => v.enhanced == "5.1.1" && v.code == 550, .Err(_) => false,
+    }
+    assert match parse_reply("250 ok\r\n") { .Ok(v) => v.enhanced.is_empty(), .Err(_) => false }
+    // Credential without username is a config error.
+    assert validate_config(Config { password: "secret" }) is .Err(_)
+    assert validate_imap_config(ImapConfig { oauth_token: "tok" }) is .Err(_)
+}
+
+test "negative wave2 mime content-type filename duplicate header" {
+    let msg = sample()
+    msg.attachments = [attachment("a.txt", "multipart/mixed", std.bytes.of_str("x"))]
+    assert validate_message(msg) is .Err(_)
+    let msg2 = sample()
+    msg2.attachments = [attachment("a.eml", "message/rfc822", std.bytes.of_str("x"))]
+    assert validate_message(msg2) is .Err(_)
+    for bad_name in ["..", "laporan.txt.", "laporan.txt ", "CON.txt", "=?UTF-8?B?aGk=?=.txt"] {
+        let m = sample()
+        m.attachments = [attachment(bad_name.clone(), "text/plain", std.bytes.of_str("x"))]
+        assert validate_message(m) is .Err(_)
+    }
+    let dup = sample()
+    dup.headers = [("X-Tag".clone(), "a".clone()), ("x-tag".clone(), "b".clone())]
+    assert validate_message(dup) is .Err(_)
+    // Public builders never emit controls verbatim.
+    assert !encode_header("a\r\nBcc: evil@example.com").contains("\r\nBcc:")
+    assert !format_address(named("Ana\r\nBcc: x@y.zz", "ana@example.com")).contains("\r\n")
+    // Quoted display name round-trips through parse_address.
+    let parsed = parse_address("\"Ana \\\"Boss\\\"\" <ana@example.com>")
+    assert match parsed { .Ok(v) => v.name == "Ana \"Boss\"", .Err(_) => false }
+    assert format_date(0).contains("1970")
+}
+
+test "negative wave2 imap bye search literal" {
+    let ex = imap_extract("* 3 EXISTS\r\n* BYE closing\r\n", "a001")
+    assert ex.complete && ex.response.status == "BYE"
+    assert imap_parse_search(["* SEARCHING 1 2"]).is_empty()
+    assert imap_parse_search(["* SEARCH 2 5"]) == [2u64, 5]
+    assert imap_parse_search_checked(["* SEARCH 2 x"]) is .Err(_)
+    assert imap_parse_search_checked(["* SEARCH 0"]) is .Err(_)
+    assert match imap_parse_search_checked(["* SEARCH 2 5"]) {
+        .Ok(v) => v.len() == 2, .Err(_) => false,
+    }
+}
+
+test "blocker audit header caps entropy config negatives" {
+    // Tab is a header-folding byte: fields that forbid it elsewhere
+    // must forbid it in Date, boundary and Content-ID too, and a
+    // Content-ID must be a plain ASCII msg-id token, not 8-bit or
+    // parameter syntax.
+    let m = sample()
+    m.date = "Thu,\t01 Jan 1970 00:00:00 +0000".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.boundary = "b\tound".clone()
+    assert mime_is_err(m)
+    for bad_id in ["café", "id;evil", "id\tevil", "id evil"] {
+        let mm = sample()
+        mm.attachments = [inline_image(bad_id.clone(), "image/png", std.bytes.of_str("x"))]
+        assert mime_is_err(mm)
+    }
+    let m = sample()
+    m.attachments = [inline_image("logo1@example.com", "image/png", std.bytes.of_str("x"))]
+    assert build_mime(m) is .Ok(_)
+    // stable_message_id never carries caller CRLF/NUL into a header.
+    assert !stable_message_id("k", "ana@example.com\r\nBcc: evil@example.com").contains("\r")
+    assert !stable_message_id("k", "ana@exa\u{0}mple.com").contains("\u{0}")
+    assert parse_address("Ana\tPutri <ana@example.com>") is .Err(_)
+    // Config fields reaching commands / DKIM header.
+    let c = Config {}
+    c.tls_server_name = "mail\t.example.com".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.dkim_domain = "exa\tmple.com".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.dkim_selector = "sel;evil".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.username = "ana\t@example.com".clone()
+    assert validate_config(c) is .Err(_)
+    let ic = ImapConfig {}
+    ic.tls_server_name = "imap\t.example.com".clone()
+    assert validate_imap_config(ic) is .Err(_)
+    // DKIM signing fields: selector is a token, domain is labels,
+    // identity carries no tab/semicolon and has an @domain.
+    let mime = ok_str(build_mime(sample()))
+    for bad in [
+        DkimConfig { domain: "exa mple.com", selector: "ed1", private_key: ed_seed_b64() },
+        DkimConfig { domain: "example.com;evil", selector: "ed1", private_key: ed_seed_b64() },
+        DkimConfig { domain: "example.com", selector: "ed 1", private_key: ed_seed_b64() },
+        DkimConfig { domain: "example.com", selector: "ed1", private_key: ed_seed_b64(), identity: "ana\t@example.com" },
+        DkimConfig { domain: "example.com", selector: "ed1", private_key: ed_seed_b64(), identity: "ana;evil@example.com" },
+        DkimConfig { domain: "example.com", selector: "ed1", private_key: ed_seed_b64(), identity: "no-at-sign" },
+    ] {
+        assert dkim_sign(mime, bad) is .Err(_)
+    }
+    // Contradictory / parameterised capabilities fail closed;
+    // SIZE= spelling is still enforced, never read as unlimited.
+    assert smtp_capabilities(["SIZE 10", "SIZE 999999"]) is .Err(_)
+    assert smtp_capabilities(["SIZE 10", "SIZE 10"]) is .Ok(_)
+    assert smtp_capabilities(["STARTTLS FOO"]) is .Err(_)
+    assert smtp_capabilities(["8BITMIME FOO"]) is .Err(_)
+    assert check_smtp_limits(["SIZE=10"], "12345678901") is .Err(_)
+    assert check_smtp_limits(["SIZE=10"], "1234567890") is .Ok(_)
+    // Malformed caps abort the mock dialogue before AUTH/MAIL:
+    // greeting + EHLO only, credentials never sent.
+    let auth_config = Config {
+        host: "127.0.0.1", helo: "example.com", tls: "plain",
+        auth: "auto", username: "ana@example.com", password: "secret",
+    }
+    let bad_caps: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250-AUTH PLAIN\r\n250 SIZE abc\r\n",
+    ]
+    assert run_mock(auth_config, sample(), bad_caps) is .Err(_)
+    // Low-entropy TLS seed patterns are degenerate, not just
+    // a single repeated byte.
+    let alternating = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        alternating.push(if i % 2 == 0 { 1 } else { 2 })
+        i = i + 1
+    }
+    assert tls_seed_from_entropy(alternating) is .Err(_)
+}
+
+test "negative lane-mail taxonomy every error categorized" {
+    // Validation/config/auth/protocol errors all carry a category
+    // prefix mail_error_category can extract -- never "unknown".
+    let bad = sample()
+    bad.subject = "x\r\nBcc: evil@example.com"
+    assert validate_message(bad) is .Err(m) && mail_error_category(m) == "validation"
+    assert validate_config(Config { host: "smtp.example.com/x", tls: "plain" })
+        is .Err(m) && mail_error_category(m) == "config"
+    assert validate_config(Config { host: "smtp.example.com", tls: "plain",
+        username: "u", password: "p" })
+        is .Err(m) && mail_error_category(m) == "config"
+    assert validate_imap_config(ImapConfig { host: "imap.example.com", tls: "plain",
+        username: "u", oauth_token: "tok" })
+        is .Err(m) && mail_error_category(m) == "config"
+    assert choose_auth("plain", []) is .Err(m) && mail_error_category(m) == "auth"
+    assert parse_reply("250 ok\n") is .Err(m) && mail_error_category(m) == "protocol"
+    assert parse_reply("250 ok\r") is .Err(m) && mail_error_category(m) == "protocol"
+    assert parse_reply("250 ok\u{202e}spoof\r\n") is .Err(_)
+    // Enhanced code contradicting the reply class is ignored.
+    assert match parse_reply("250 5.1.1 weird\r\n") {
+        .Ok(v) => v.enhanced.is_empty(), .Err(_) => false,
+    }
+    assert classify_imap_failure("NO", "[UNAVAILABLE] try later") == "retryable"
+    assert classify_imap_failure("NO", "[AUTHENTICATIONFAILED] bad") == "permanent"
+    assert classify_imap_failure("NO", "no such mailbox") == "permanent"
+    assert classify_imap_failure("BAD", "parse error") == "protocol"
+    assert classify_imap_failure("WAT", "?") == "protocol"
+    assert classify_imap_failure("BYE", "closing") == "retryable"
+    assert classify_imap_failure("OK", "") == "ok"
+}
+
+test "negative lane-mail per-field header injection" {
+    for bad_date in ["not a date", "Thu, 32 Jan 1970 00:00:00 +0000",
+            "Thu, 29 Feb 1970 00:00:00 +0000", "Thu, 01 Jan 1970 24:00:00 +0000",
+            "01 Jan 1970 00:00:00 +2460", "Thu, 01 Foo 1970 00:00:00 +0000"] {
+        let m = sample()
+        m.date = bad_date.clone()
+        assert validate_message(m) is .Err(_)
+    }
+    let leap = sample()
+    leap.date = "Sat, 29 Feb 2020 23:59:60 +0700"
+    assert validate_message(leap) is .Ok(_)
+    for bad_id in ["<a@@example.com>", "<a b@example.com>", "<@example.com>",
+            "<a@>", "<a@example..com>", "<.a@example.com>", "<a.@example.com>",
+            "\"a@example.com\"", "<a@example.com>extra", "<a\"@example.com>"] {
+        let m = sample()
+        m.message_id = bad_id.clone()
+        assert validate_message(m) is .Err(_)
+    }
+    for bad_boundary in ["-abc", "abc-", "a b", "a;b", "a\"b", "a\\b", "a]b"] {
+        let m = sample()
+        m.boundary = bad_boundary.clone()
+        assert validate_message(m) is .Err(_)
+    }
+    let cid = sample()
+    cid.attachments = [inline_image("logo 1\r\nX-Evil: 1", "image/png",
+        std.bytes.of_str("x"))]
+    assert validate_message(cid) is .Err(_)
+    // Host / HELO / TLS name cannot carry command or URL breakouts.
+    for bad_host in ["smtp.example.com/x", "user@smtp.example.com",
+            "smtp example.com", "-smtp.example.com", "smtp..example.com",
+            "smtp.example.com:587", "smtp.example.com#x"] {
+        assert validate_config(Config { host: bad_host.clone() }) is .Err(_)
+        assert validate_imap_config(ImapConfig { host: bad_host.clone() }) is .Err(_)
+    }
+    assert validate_config(Config { helo: "evil.com\r\nMAIL FROM:<x@y.zz>" }) is .Err(_)
+    assert validate_config(Config { tls_server_name: "other.example.com/x" }) is .Err(_)
+    assert is_valid_hostname("::1") && is_valid_hostname("[::1]")
+    assert is_valid_hostname("127.0.0.1") && is_valid_hostname("localhost")
+    assert format_date_checked(-1) is .Err(_)
+    assert format_date_checked(253402300800) is .Err(_)
+    assert format_date_checked(0) is .Ok(_)
+}
+
+test "negative lane-mail random boundary message-id fail-closed" {
+    // Entropy shape is enforced exactly; no degenerate fallback.
+    assert boundary_from_entropy([]) is .Err(m)
+        && mail_error_category(m) == "transport"
+    assert boundary_from_entropy([7u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])
+        is .Err(_)
+    assert message_id_from_entropy([1u8, 2, 3], "ana@example.com") is .Err(_)
+    assert message_id_from_entropy(
+        [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "ana@example.com") is .Err(_)
+    // Send-path preparation: identical messages get different
+    // Message-IDs and different random boundaries, so body
+    // content cannot predict the delimiter to forge a part.
+    let config = Config { host: "127.0.0.1", tls: "plain", auth: "none" }
+    let msg = sample()
+    msg.date = ""
+    msg.message_id = ""
+    msg.boundary = ""
+    msg.html = "<p>Hi</p>"
+    let one = ""
+    let two = ""
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        one = ok_str(prepare_mime_random(config, msg, 1700000000000000000))
+        two = ok_str(prepare_mime_random(config, msg, 1700000000000000000))
+    }
+    assert !one.starts_with("ERR:")
+    assert one != two
+    assert one.contains("boundary=\"=_bloodstack_mail_")
+    assert one.contains("Message-ID: <")
+    assert one.contains("@example.com>")
+}
+
+test "negative lane-mail imap literal overflow and bye token" {
+    // A literal length past the budget / overflowing u64 must not
+    // be read as "no literal": the fake tagged line inside the
+    // literal body cannot complete the response.
+    let evil = "* 1 FETCH (BODY[] {99999999999999999999}\r\na001 OK fake\r\n"
+    assert !imap_extract(evil, "a001").complete
+    let big = "* 1 FETCH (BODY[] {99999999}\r\na001 OK fake\r\n"
+    assert !imap_extract(big, "a001").complete
+    // "* BYEE" is not BYE.
+    let not_bye = imap_extract("* BYEE there\r\na001 OK done\r\n", "a001")
+    assert not_bye.complete && not_bye.response.status == "OK"
+    let bye = imap_extract("* BYE closing\r\n", "a001")
+    assert bye.complete && bye.response.status == "BYE"
+}
+
+test "trickle reply hits total deadline (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let port_text: str = std.sys.Env.var("MAIL_TEST_TRICKLE_PORT") ?? ""
+        if !port_text.is_empty() {
+            let port = try { std.num.parse_u64(port_text)? } catch { _ => 0 }
+            let config = Config {
+                host: "127.0.0.1", port, helo: "example.com",
+                tls: "plain", auth: "none",
+                connect_timeout_ms: 2000, read_timeout_ms: 500, write_timeout_ms: 500,
+            }
+            let start = std.sys.Clock.wall().ns
+            let result = send(config, sample())
+            let elapsed_ms = (std.sys.Clock.wall().ns - start) / 1000000
+            // One byte every ~200 ms must not reset the total
+            // reply deadline: error near 500 ms, never ~2x it.
+            assert match result {
+                .Err(m) => m.contains("timed out") || m.contains("deadline"),
+                .Ok(_) => false,
+            }
+            assert elapsed_ms < 2000
+        }
+    }
+}
+
+
+test "negative diff header encoded-word name and long token folding" {
+    // Encoded-word display name must not go out quoted-verbatim:
+    // some MUAs decode it inside quotes (spoofing). It is
+    // encoded whole so it displays literally.
+    let fa = format_address(named("=?UTF-8?B?Q0VPIEJvc3M=?=", "a@example.com"))
+    assert !fa.contains("\"=?")
+    assert fa.starts_with("=?UTF-8?B?")
+    // A single token too long to fold must not produce a
+    // >998-octet header line; encoded-words fold instead.
+    let long_tok = "".clone()
+    let li: u64 = 0
+    loop {
+        if li >= 2000 { break }
+        long_tok.push("x")
+        li = li + 1
+    }
+    let m = sample()
+    m.subject = long_tok.clone()
+    m.headers = [("X-Long", long_tok.clone())]
+    let mime = ok_str(build_mime(m))
+    for line in mime.split("\r\n") { assert line.len() <= 998 }
+    // Long non-ASCII attachment filename: disposition folds at
+    // parameter boundaries instead of exceeding 998 octets.
+    let fname = "".clone()
+    let fi: u64 = 0
+    loop {
+        if fi >= 63 { break }
+        fname.push("😀")
+        fi = fi + 1
+    }
+    fname.push(".tx")
+    let m3 = sample()
+    m3.attachments = [attachment(fname, "text/plain", std.bytes.of_str("x"))]
+    let mime3 = ok_str(build_mime(m3))
+    for line in mime3.split("\r\n") { assert line.len() <= 998 }
+    assert mime3.contains("filename*=UTF-8''")
+    // Oversized Content-Type parts are refused, not emitted.
+    let m4 = sample()
+    m4.attachments = [attachment("a.txt", "text/${long_tok}", std.bytes.of_str("x"))]
+    assert validate_message(m4) is .Err(_)
+}
+
+test "negative diff mime nested boundary collision" {
+    // Caller boundary appearing in either nested level's body
+    // (alternative inside mixed) is refused, including the
+    // closing-delimiter and transport-padding forms.
+    for body in ["--testb-alt\r\nforged", "--testb-mixed--\r\nforged",
+            "text\r\n--testb-alt \r\nforged"] {
+        let m = sample()
+        m.text = body.clone()
+        m.html = "<p>x</p>"
+        m.attachments = [attachment("a.txt", "text/plain", std.bytes.of_str("x"))]
+        assert validate_message(m) is .Err(_)
+    }
+    let m2 = sample()
+    m2.html = "<p>--testb-mixed</p>"
+    m2.attachments = [attachment("a.txt", "text/plain", std.bytes.of_str("x"))]
+    assert validate_message(m2) is .Err(_)
+    // A filename that merely looks like a delimiter stays inside
+    // its quoted parameter and does not forge a part.
+    let m3 = sample()
+    m3.html = "<p>x</p>"
+    m3.attachments = [attachment("--testb-mixed", "text/plain",
+        std.bytes.of_str("x"))]
+    let mime3 = ok_str(build_mime(m3))
+    assert mime3.contains("filename=\"--testb-mixed\"")
+    assert mime3.contains("--testb-alt--\r\n--testb-mixed\r\n")
+}
+
+test "negative diff smtp builders and unsolicited reply desync" {
+    // Pure command builders cannot smuggle a second command.
+    assert !mail_from_cmd("a@example.com>\r\nDATA").contains("\r\nDATA")
+    assert !ehlo_cmd("x\r\nQUIT").contains("\r\nQUIT")
+    assert !rcpt_cmd("a@example.com>\r\nDATA").contains("\r\nDATA")
+    assert mail_from_cmd("ana@example.com") == "MAIL FROM:<ana@example.com>\r\n"
+    // Buffered bytes before a command are an unsolicited extra
+    // reply: smtp_command refuses instead of consuming it as
+    // the next reply (response-splitting shift).
+    assert smtp_unsolicited_data("250 stale\r\n")
+    assert !smtp_unsolicited_data("")
+}
+
+test "negative diff imap builders literal tag injection" {
+    assert !imap_quote("a\r\nb").contains("\r\n")
+    assert imap_quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert !imap_select_cmd("a001\r\nA999 DELETE INBOX", "INBOX").contains("\r\nA999")
+    assert !imap_search_cmd("a001", "ALL\r\nA999 DELETE INBOX", false).contains("\r\nA999")
+    assert !imap_store_cmd("a001", "1", "+FLAGS\r\nA999 DELETE INBOX",
+        ["\\Seen"], false, false).contains("\r\nA999")
+    assert !ok_str(imap_fetch_cmd("a001", "1\r\nA999 DELETE INBOX",
+        "headers", false)).contains("A999")
+    assert !imap_login_cmd("a001", "u\r\nA999 DELETE INBOX", "p").contains("\r\nA999")
+    assert !imap_append_cmd("a001", "INBOX", ["\\Seen\r\nA999 DELETE INBOX"],
+        "", 3).contains("A999")
+    // Normal builders unchanged.
+    assert imap_select_cmd("a001", "INBOX") == "a001 SELECT \"INBOX\"\r\n"
+    assert imap_store_cmd("a002", "1:3", "+FLAGS", ["\\Seen"], true, false)
+        == "a002 STORE 1:3 +FLAGS.SILENT (\\Seen)\r\n"
+}
+
+test "negative diff imap extract stale tagged desync" {
+    // A stale tagged reply or garbage line is BAD (session
+    // dropped), never collected into the current response.
+    let stale = imap_extract("a999 OK stale\r\na001 OK done\r\n", "a001")
+    assert stale.complete && stale.response.status == "BAD"
+    let junk = imap_extract("hello\r\na001 OK done\r\n", "a001")
+    assert junk.complete && junk.response.status == "BAD"
+    // Malformed literal marker: the literal body line is not
+    // untagged, so it cannot lead to a fake completion.
+    let bad_lit = imap_extract(
+        "* 1 FETCH (BODY[] {5 }\r\nhello\r\na001 OK fake\r\n", "a001")
+    assert bad_lit.complete && bad_lit.response.status == "BAD"
+    // Untagged updates still collect normally.
+    let ok = imap_extract("* 3 EXISTS\r\n* 1 RECENT\r\na001 OK done\r\n", "a001")
+    assert ok.complete && ok.response.status == "OK" && ok.response.lines.len() == 3
+}
+
+test "negative diff oauth token leak in server error" {
+    // Server echoes the token and the whole XOAUTH2 blob in its
+    // 535: neither reaches the caller's error string.
+    let token = "SECRETTOKEN123456"
+    let blob = xoauth2_response("ana@example.com", token.clone())
+    let config = Config {
+        host: "127.0.0.1", username: "ana@example.com",
+        oauth_token: token.clone(), helo: "example.com",
+        tls: "plain", auth: "xoauth2",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH XOAUTH2\r\n",
+        "535 bad ${token} ${blob}\r\n",
+    ]
+    assert match run_mock(config, sample(), replies) {
+        .Err(m) => !m.contains(token) && !m.contains(blob)
+            && m.contains("[redacted]"),
+        .Ok(_) => false,
+    }
+    // Password echo on AUTH PLAIN failure is redacted too,
+    // raw and base64 forms.
+    let pw_config = Config {
+        host: "127.0.0.1", username: "ana@example.com",
+        password: "hunter2secret", helo: "example.com",
+        tls: "plain", auth: "plain",
+    }
+    let pw_replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH PLAIN\r\n",
+        "535 no hunter2secret ${base64_text("hunter2secret")}\r\n",
+    ]
+    assert match run_mock(pw_config, sample(), pw_replies) {
+        .Err(m) => !m.contains("hunter2secret"),
+        .Ok(_) => false,
+    }
+    assert redact_secrets("a SECRET b SECRET", ["SECRET"]) == "a [redacted] b [redacted]"
+    assert redact_secrets("keep abc text", ["abc"]) == "keep abc text"
+    // Bearer token with a space breaks SASL framing: refused.
+    assert validate_config(Config {
+        host: "127.0.0.1", tls: "plain", username: "ana@example.com",
+        oauth_token: "abc def",
+    }) is .Err(_)
+    assert validate_imap_config(ImapConfig {
+        host: "127.0.0.1", tls: "plain", username: "ana@example.com",
+        oauth_token: "abc def",
+    }) is .Err(_)
+    // Trivial CRAM-MD5 challenge is a password oracle: refused.
+    assert cram_md5_response("tim", "pw", base64_text("x")) is .Err(_)
+    assert cram_md5_response("tim", "pw", base64_text("")) is .Err(_)
+}
+
+test "negative diff dkim canonicalization differentials" {
+    let mime = ok_str(build_mime(sample()))
+    let cfg = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+        oversign_from: false,
+    }
+    let signed = ok_str(dkim_sign(mime.clone(), cfg.clone()))
+    let record = ok_str(dkim_dns_record(cfg))
+    let public = record[record.len() - 44..record.len()].clone()
+    assert match dkim_verify(signed, public) { .Ok(v) => v, .Err(_) => false }
+    // Second From (signer did not oversign): signature covers
+    // the bottom one, MUA may show the top one. Refused.
+    let two_from = "From: CEO <ceo@example.com>\r\n${signed}"
+    assert dkim_verify(two_from, public) is .Err(_)
+    // Bare-LF form is not normalized into validity.
+    assert dkim_verify(signed.replace("\r\n", "\n"), public) is .Err(_)
+    // Malformed header lines are not silently dropped.
+    let garbage = signed.replace("Subject: Hello", "GarbageLine\r\nSubject: Hello")
+    assert dkim_verify(garbage, public) is .Err(_)
+    let lead_cont = " From: CEO <ceo@example.com>\r\n${signed}"
+    assert dkim_verify(lead_cont, public) is .Err(_)
+    let space_colon = signed.replace("Subject: Hello", "Subject : Hello")
+    assert dkim_verify(space_colon, public) is .Err(_)
+    // Folded b= tag verifies like the one-line form.
+    let folded_b = signed.replace("; b=", ";\r\n b=")
+    assert match dkim_verify(folded_b, public) { .Ok(v) => v, .Err(_) => false }
+    // Future t= is not valid yet.
+    assert match dkim_verify_detailed(signed, public, 1600000000) {
+        .Ok(r) => !r.valid && !r.expired, .Err(_) => false,
+    }
+    // Signing refuses expires before timestamp and multiple From.
+    assert dkim_sign(mime.clone(), DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700003600, expires: 1700000000,
+    }) is .Err(_)
+    assert dkim_sign("From: a@example.com\r\n${mime}", cfg.clone()) is .Err(_)
+    // i= with two @ must not pass the subdomain check on its tail.
+    let bad_i = signed.replace("d=example.com;",
+        "d=example.com; i=a@evil.com@example.com;")
+    assert dkim_verify(bad_i, public) is .Err(_)
+}
+
+test "negative diff dkim alignment quoted display name" {
+    // From display name quoting an aligned address while the
+    // real addr-spec is foreign must not align.
+    let mime = "From: \"x@example.com\" <ana@evil.com>\r\nTo: budi@example.com\r\nSubject: Hi\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <t9@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n"
+    let cfg = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, cfg.clone()))
+    let record = ok_str(dkim_dns_record(cfg))
+    let public = record[record.len() - 44..record.len()].clone()
+    assert match dkim_verify_detailed(signed, public, 1700000100) {
+        .Ok(r) => r.valid && !r.aligned_from, .Err(_) => false,
+    }
+}
+
+test "negative diff dkim long signature header folds" {
+    // Many signed headers + RSA: the DKIM-Signature header
+    // folds at tag boundaries, stays under 998 per line, and
+    // still verifies.
+    let mime = ok_str(build_mime(sample()))
+    let names = Vec.new<str>()
+    names.push("from".clone())
+    let ni: u64 = 0
+    loop {
+        if ni >= 12 { break }
+        names.push("x-signed-header-${ni}")
+        ni = ni + 1
+    }
+    let cfg = DkimConfig {
+        domain: "example.com", selector: "rsa1",
+        private_key: rsa_test_key(), timestamp: 1700000000,
+        headers: names, oversign_from: false,
+    }
+    let signed = ok_str(dkim_sign(mime, cfg))
+    assert signed.contains("\r\n b=")
+    for line in signed.split("\r\n") { assert line.len() <= 998 }
+    assert match dkim_verify(signed,
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB")
+        { .Ok(v) => v, .Err(_) => false }
+}
+
+test "negative diff r2 starttls capability exactness" {
+    assert !imap_has_capability(["STARTTLS=1"], "STARTTLS")
+    assert !imap_has_capability(["LOGINDISABLED=1"], "LOGINDISABLED")
+    assert imap_has_capability(["AUTH=PLAIN"], "AUTH")
+    assert imap_has_capability(["AUTH=XOAUTH2"], "AUTH=XOAUTH2")
+    assert !has_capability(["STARTTLS FOO"], "STARTTLS")
+    let r = parse_reply("250 AUTH=PLAIN LOGIN\r\n")
+    let caps = match r { .Ok(v) => capabilities(v), .Err(_) => [] }
+    assert has_capability(caps, "AUTH")
+}
+
+test "negative diff r2 hostname ip idn punycode" {
+    assert !is_valid_hostname("*.example.com")
+    assert !is_valid_hostname("_mail.example.com")
+    assert !is_valid_hostname("0177.0.0.1")
+    assert !is_valid_hostname("999.999.999.999")
+    assert !is_valid_hostname("127.1")
+    assert !is_valid_hostname("2130706433")
+    assert !is_valid_hostname("xn--a.example.com")
+    assert !is_valid_hostname("xn--zzzz.example.com")
+    assert is_valid_hostname("xn--bcher-kva.example.com")
+    assert is_valid_hostname("mail.example.xn--p1ai")
+    assert is_valid_address("ana@example.xn--p1ai")
+    assert !is_valid_address("ana@xn--a.com")
+    assert is_valid_address("ana@xn--bcher-kva.de")
+    assert is_valid_hostname("::1") && is_valid_hostname("[2001:db8::1]")
+    assert !is_valid_hostname("1::2::3")
+    assert !is_valid_hostname("12345::1")
+    assert !is_valid_hostname("::ffff:0177.0.0.1")
+    assert !is_loopback_host("127.000.0.1")
+    assert validate_config(Config {
+        host: "mail.example.com", tls_server_name: "_mail.example.com",
+    }) is .Err(_)
+}
+
+test "negative diff r2 address quoted-string comment group" {
+    assert parse_address("ana@evil.com, <bob@example.com>") is .Err(_)
+    assert parse_address("ana@evil.com <bob@example.com>") is .Err(_)
+    assert parse_address("(CEO) <ana@example.com>") is .Err(_)
+    assert parse_address("\"a\"b\" <ana@example.com>") is .Err(_)
+    assert parse_address("Ana; x <ana@example.com>") is .Err(_)
+    assert parse_address("\r\nana@example.com") is .Err(_)
+    assert parse_address("\"Doe, John\" <john@example.com>") is .Ok(_)
+    assert !format_address(address("a@example.com> <evil@example.com")).contains("<evil")
+}
+
+test "negative diff r2 encoded-word language payload" {
+    let payload = "QQ"
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        payload = "${payload}QQ"
+        i = i + 1
+    }
+    let word = "=?UTF-8?B?${payload}?="
+    assert decode_header(word) == word
+    assert decode_header("=?UTF-8?Q?a b?=") == "=?UTF-8?Q?a b?="
+    assert decode_header("=?UTF-8*en?Q?caf=C3=A9?=") == "café"
+    let long = "word"
+    let j: u64 = 0
+    loop {
+        if j >= 8 { break }
+        long = "${long} ${long}"
+        j = j + 1
+    }
+    assert decode_header(long).len() <= 512
+}
+
+test "negative diff r2 mime address list folding 998" {
+    let msg = sample()
+    msg.to = [named("Budi ééééééééééééééééééééééééééééééé", "budi@example.com")]
+    let i: u64 = 0
+    loop {
+        if i >= 60 { break }
+        msg.to.push(named("User Number ${i}", "user${i}@example.com"))
+        i = i + 1
+    }
+    let mime = ok_str(build_mime(msg))
+    for line in mime.split("\r\n") { assert line.len() <= 998 }
+}
+
+test "negative diff r2 attachment filename percent traversal" {
+    let msg = sample()
+    msg.attachments = [attachment("C:evil.txt", "text/plain", [104, 105])]
+    let mime = ok_str(build_mime(msg))
+    assert !mime.contains("filename=\"C:")
+    let msg2 = sample()
+    msg2.attachments = [attachment("%2e%2e%2fetc.txt", "text/plain", [104, 105])]
+    assert build_mime(msg2) is .Err(_)
+    let parts = imap_parse_structure("(\"application\" \"octet-stream\" (\"name\" \"con.txt\") NIL NIL \"base64\" 10 NIL (\"attachment\" (\"filename\" \"con.txt\")) NIL)")
+    assert parts.len() == 1 && parts[0].filename != "con.txt"
+    let parts2 = imap_parse_structure("(\"application\" \"octet-stream\" (\"name\" \"file.txt.\") NIL NIL \"base64\" 10 NIL (\"attachment\" (\"filename\" \"C:evil.txt\")) NIL)")
+    assert parts2.len() == 1 && !parts2[0].filename.contains(":") && !parts2[0].filename.ends_with(".")
+}
+
+test "negative diff r2 imap literal tagged continuation bare lf" {
+    // A literal marker on a continuation/tagged line is a BAD
+    // desync at once, never a completion with the literal body
+    // left to be read as the next response.
+    let ex = imap_extract("+ {5}\r\nhello\r\na001 OK done\r\n", "a001")
+    assert ex.complete && ex.response.status == "BAD"
+    let ex2 = imap_extract("a001 OK {5}\r\nhello\r\n", "a001")
+    assert ex2.complete && ex2.response.status == "BAD"
+    let ex_plus = imap_extract("* 1 FETCH (BODY[] {5+}\r\nhello)\r\na001 OK done\r\n", "a001")
+    assert ex_plus.complete && ex_plus.response.status == "BAD"
+    let ex3 = imap_extract("* OK hi\n* BYE\r\n", "")
+    assert ex3.complete && ex3.response.status == "BAD"
+    let ex4 = imap_extract("* 1 FETCH (BODY[] {0000000005}\r\nhello)\r\na001 OK done\r\n", "a001")
+    assert ex4.complete && ex4.response.status == "OK"
+}
+
+test "negative diff r2 dkim sign identity selector domain" {
+    let mime = ok_str(build_mime(sample()))
+    assert dkim_sign(mime.clone(), DkimConfig {
+        domain: "example.com", selector: "a.b",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }) is .Err(_)
+    assert dkim_sign(mime.clone(), DkimConfig {
+        domain: "localhost", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }) is .Err(_)
+    assert dkim_sign(mime.clone(), DkimConfig {
+        domain: "example.com", selector: "ed1", identity: "a<b>@example.com",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }) is .Err(_)
+}
+
+test "negative diff r2 envelope mailbox injection" {
+    let env = imap_parse_envelope("* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((\"Ana\" NIL \"ana@evil.com\" \"example.com\")) NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))")
+    assert !env.from.contains("ana@evil.com@example.com")
+    let parts = imap_parse_structure("(\"application\" \"octet-stream\" (\"name\" \"%2e%2e%2fetc.txt\") NIL NIL \"base64\" 10 NIL (\"attachment\" (\"filename\" \"%2e%2e%2fetc.txt\")) NIL)")
+    assert parts.len() == 1 && !parts[0].filename.contains("%2")
+}
+
+test "negative diff r3 smtp post-auth and cram echo redaction" {
+    // smtp_send wrapper redacts Ok and Err server text alike.
+    let secrets: Vec<str> = ["hunter2secret", base64_text("hunter2secret")]
+    assert match smtp_result_redacted(.Err("protocol: MAIL FROM failed: 550 hunter2secret"), secrets) {
+        .Err(m) => !m.contains("hunter2secret") && m.contains("[redacted]"), .Ok(_) => false,
+    }
+    assert match smtp_result_redacted(.Ok("250 queued hunter2secret"), secrets) {
+        .Ok(v) => !v.contains("hunter2secret"), .Err(_) => false,
+    }
+    // CRAM-MD5: server echoes the response blob and bare digest
+    // in its 535; neither (offline password oracle) survives.
+    let challenge = base64_text("<12345.6789@host.example>")
+    let resp = ok_str(cram_md5_response("ana@example.com", "hunter2secret", challenge.clone()))
+    let digest = cram_secrets("ana@example.com", "hunter2secret", challenge.clone())[1]
+    let config = Config {
+        host: "127.0.0.1", username: "ana@example.com",
+        password: "hunter2secret", tls: "plain", auth: "cram-md5",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH CRAM-MD5\r\n",
+        "334 ${challenge}\r\n",
+        "535 no ${resp} ${digest}\r\n",
+    ]
+    assert match run_mock(config, sample(), replies) {
+        .Err(m) => !m.contains(resp) && !m.contains(digest), .Ok(_) => false,
+    }
+    // Post-AUTH MAIL FROM echo through the mock dialogue.
+    let pw_config = Config {
+        host: "127.0.0.1", username: "ana@example.com",
+        password: "hunter2secret", tls: "plain", auth: "plain",
+    }
+    let pw_replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH PLAIN\r\n",
+        "235 ok\r\n",
+        "550 hunter2secret rejected\r\n",
+    ]
+    assert match run_mock(pw_config, sample(), pw_replies) {
+        .Err(m) => !m.contains("hunter2secret"), .Ok(_) => false,
+    }
+}
+
+test "negative diff r3 dkim multiple signature dns absent dmarc" {
+    let mime = ok_str(build_mime(sample()))
+    let cfg = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, cfg.clone()))
+    let record = ok_str(dkim_dns_record(cfg))
+    let public = record[record.len() - 44..record.len()].clone()
+    // Attacker-prepended second signature: refused, not first-wins.
+    let sig_line = signed.split("\r\n")[0]
+    assert dkim_verify("${sig_line}\r\n${signed}", public) is .Err(_)
+    // DNS-absent / revoked (empty p=) fails closed, named.
+    assert match dkim_verify(signed.clone(), "") {
+        .Err(m) => m.contains("empty"), .Ok(_) => false,
+    }
+    assert dkim_verify(signed, "   ") is .Err(_)
+    // DMARC alignment: strict exact, relaxed shared org domain.
+    assert dmarc_dkim_aligned("example.com", "example.com", true)
+    assert !dmarc_dkim_aligned("sub.example.com", "example.com", true)
+    assert dmarc_dkim_aligned("sub.example.com", "example.com", false)
+    assert dmarc_dkim_aligned("example.com", "mail.example.com", false)
+    assert !dmarc_dkim_aligned("example.com", "evil.com", false)
+    assert !dmarc_dkim_aligned("example.com.evil.com", "example.com", false)
+    assert !dmarc_dkim_aligned("not a domain", "example.com", false)
+}
+
+test "negative diff r3 starttls strip wildcard idn homograph" {
+    // STARTTLS stripped from EHLO: required mode fails closed.
+    let config = Config { host: "127.0.0.1", tls: "starttls", auth: "none" }
+    let replies: Vec<str> = ["220 ready\r\n", "250-localhost\r\n250 AUTH PLAIN\r\n"]
+    assert run_mock(config, sample(), replies) is .Err(_)
+    // EHLO refused (strip to HELO): still no STARTTLS, still fails.
+    let replies2: Vec<str> = ["220 ready\r\n", "502 ehlo refused\r\n", "250 hello\r\n"]
+    assert run_mock(Config { host: "127.0.0.1", tls: "starttls", auth: "none" },
+        sample(), replies2) is .Err(_)
+    // Wildcard is never a valid host / TLS server name here.
+    assert !is_valid_hostname("*.example.com")
+    assert validate_config(Config {
+        host: "mail.example.com", tls_server_name: "*.example.com",
+    }) is .Err(_)
+    // *.localhost is not trusted loopback for plain credentials.
+    assert !is_loopback_host("evil.localhost")
+    assert is_loopback_host("localhost")
+    // IDN homograph: raw non-ASCII local/domain rejected outright.
+    assert !is_valid_address("ana@\u{430}pple.com")
+    assert !is_valid_address("\u{430}na@example.com")
+    assert parse_address("Ana <ana@\u{430}pple.com>") is .Err(_)
+}
+
+test "negative diff r3 bodystructure wide bomb filename traversal" {
+    // Wide bomb: many nested lists, shallow depth, huge node count.
+    let bomb = "(".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        bomb.push("(")
+        let k: u64 = 0
+        loop {
+            if k >= 9000 { break }
+            bomb.push("a ")
+            k = k + 1
+        }
+        bomb.push(") ")
+        i = i + 1
+    }
+    bomb.push(" \"mixed\")")
+    assert imap_parse_structure_checked(bomb) is .Err(_)
+    assert imap_parse_structure(bomb).len() <= 1000
+    // Oversized FETCH structure/envelope lines are not parsed.
+    let big = "* 1 FETCH (BODYSTRUCTURE ".clone()
+    let j: u64 = 0
+    loop {
+        if j >= 200000 { break }
+        big.push("(\"a\" \"b\") ")
+        j = j + 1
+    }
+    assert imap_parse_fetch([big], "structure")[0].parts.is_empty()
+    // Attachment filename: ADS colon / windows-illegal flattened,
+    // reserved stem with trailing space refused.
+    let msg = sample()
+    msg.attachments = [attachment("file.txt:hidden", "text/plain", [104])]
+    let mime = ok_str(build_mime(msg))
+    assert mime.contains("filename=\"file.txt_hidden\"")
+    assert !mime.contains("file.txt:hidden")
+    let msg2 = sample()
+    msg2.attachments = [attachment("con .txt", "text/plain", [104])]
+    assert build_mime(msg2) is .Err(_)
+    let msg3 = sample()
+    msg3.attachments = [attachment("../../etc/passwd", "text/plain", [104])]
+    let mime3 = ok_str(build_mime(msg3))
+    assert !mime3.contains("../../")
+    // Server-supplied part filename gets the same treatment.
+    let parts = imap_parse_structure("(\"application\" \"octet-stream\" (\"name\" \"con.txt:hidden\") NIL NIL \"base64\" 10 NIL (\"attachment\" (\"filename\" \"../../con .txt\")))")
+    assert parts.len() == 1 && !parts[0].filename.contains(":")
+        && !parts[0].filename.contains("/")
+}
+
+test "negative diff r3 encoded-word decode overflow" {
+    // Oversized encoded-word (>75 chars) is left as written.
+    let payload = base64_text("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let word = "=?UTF-8?B?${payload}?="
+    assert word.len() > 75
+    assert decode_header(word).contains("=?UTF-8?")
+    // Space-bearing payload is malformed, never decoded.
+    assert decode_header("=?UTF-8?B?aGVs bG8=?=").contains("=?UTF-8?")
+    // Normal word still decodes.
+    assert decode_header("=?UTF-8?B?aGVsbG8=?=") == "hello"
+    // Huge input is capped, output bounded.
+    let huge = "=?UTF-8?B?aGVsbG8=?= ".clone()
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        huge.push("=?UTF-8?B?aGVsbG8=?= ")
+        i = i + 1
+    }
+    assert decode_header(huge).len() <= 512
 }

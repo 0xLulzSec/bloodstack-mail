@@ -299,10 +299,10 @@ fn rsa_modexp(base: Vec<u8>, exp: Vec<u8>, modulus: Vec<u8>) -> Result<Vec<u8>, 
     }
     let bits = n_bytes.len() * 8
     if bits < 1024 || bits > 4096 {
-        return .Err("RSA modulus must be 1024 to 4096 bits, got ${bits}")
+        return .Err("validation: RSA modulus must be 1024 to 4096 bits, got ${bits}")
     }
     if n_bytes[n_bytes.len() - 1] % 2 == 0 {
-        return .Err("RSA modulus is even")
+        return .Err("validation: RSA modulus is even")
     }
     let count = (n_bytes.len() + 3) / 4
     let n = limbs_of(n_bytes, count)
@@ -382,7 +382,7 @@ fn rsa_modexp(base: Vec<u8>, exp: Vec<u8>, modulus: Vec<u8>) -> Result<Vec<u8>, 
 
 // Returns (tag, content_start, content_len, next_pos).
 fn der_tlv(data: Vec<u8>, pos: u64) -> Result<(u64, u64, u64, u64), str> {
-    if pos + 2 > data.len() { return .Err("truncated DER") }
+    if pos + 2 > data.len() { return .Err("validation: truncated DER") }
     let tag = data[pos].to_u64()
     let first_len = data[pos + 1].to_u64()
     let header: u64 = 2
@@ -392,7 +392,7 @@ fn der_tlv(data: Vec<u8>, pos: u64) -> Result<(u64, u64, u64, u64), str> {
     } else {
         let nbytes = first_len & 127
         if nbytes == 0 || nbytes > 4 || pos + 2 + nbytes > data.len() {
-            return .Err("bad DER length")
+            return .Err("validation: bad DER length")
         }
         let i: u64 = 0
         loop {
@@ -402,7 +402,7 @@ fn der_tlv(data: Vec<u8>, pos: u64) -> Result<(u64, u64, u64, u64), str> {
         }
         header = 2 + nbytes
     }
-    if pos + header + length > data.len() { return .Err("DER length overruns data") }
+    if pos + header + length > data.len() { return .Err("validation: DER length overruns data") }
     .Ok((tag, pos + header, length, pos + header + length))
 }
 
@@ -411,7 +411,7 @@ fn der_int(data: Vec<u8>, pos: u64) -> Result<(Vec<u8>, u64), str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if tag != 2 { return .Err("expected DER INTEGER") }
+    if tag != 2 { return .Err("validation: expected DER INTEGER") }
     let bytes = data.slice(start, start + len)
     loop {
         if bytes.len() <= 1 || bytes[0] != 0 { break }
@@ -492,7 +492,7 @@ fn parse_pkcs1_private(der: Vec<u8>) -> Result<RsaKey, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if tag != 48 { return .Err("RSA private key is not a DER sequence") }
+    if tag != 48 { return .Err("validation: RSA private key is not a DER sequence") }
     let (_, after_version) = match der_int(der, start) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -517,13 +517,13 @@ fn parse_pkcs1_private(der: Vec<u8>) -> Result<RsaKey, str> {
 pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
     let der = match pem_decode(text) {
         .Ok(v) => v,
-        .Err(m) => return .Err("cannot decode RSA private key: ${m}"),
+        .Err(m) => return .Err("validation: cannot decode RSA private key: ${m}"),
     }
     let (tag, start, _, _) = match der_tlv(der, 0) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if tag != 48 { return .Err("RSA private key is not a DER sequence") }
+    if tag != 48 { return .Err("validation: RSA private key is not a DER sequence") }
     let (_, p1) = match der_int(der, start) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -544,10 +544,10 @@ pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        if oct_tag != 4 { return .Err("PKCS#8 key has no octet string") }
+        if oct_tag != 4 { return .Err("validation: PKCS#8 key has no octet string") }
         return parse_pkcs1_private(der.slice(oct_start, oct_start + oct_len))
     }
-    .Err("unrecognized RSA private key structure")
+    .Err("validation: unrecognized RSA private key structure")
 }
 
 // RSA public key from a DKIM p= value (base64 SubjectPublicKeyInfo),
@@ -555,13 +555,13 @@ pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
 pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
     let der = match pem_decode(text) {
         .Ok(v) => v,
-        .Err(m) => return .Err("cannot decode RSA public key: ${m}"),
+        .Err(m) => return .Err("validation: cannot decode RSA public key: ${m}"),
     }
     let (tag, start, _, _) = match der_tlv(der, 0) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if tag != 48 { return .Err("RSA public key is not a DER sequence") }
+    if tag != 48 { return .Err("validation: RSA public key is not a DER sequence") }
     let (second_tag, alg_start, alg_len, p2) = match der_tlv(der, start) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -585,13 +585,13 @@ pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        if bit_tag != 3 || bit_len < 1 { return .Err("SPKI key has no bit string") }
+        if bit_tag != 3 || bit_len < 1 { return .Err("validation: SPKI key has no bit string") }
         let inner = der.slice(bit_start + 1, bit_start + bit_len)
         let (inner_tag, inner_start, _, _) = match der_tlv(inner, 0) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        if inner_tag != 48 { return .Err("SPKI bit string is not a sequence") }
+        if inner_tag != 48 { return .Err("validation: SPKI bit string is not a sequence") }
         let (n, p1) = match der_int(inner, inner_start) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
@@ -602,7 +602,7 @@ pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
         }
         return rsa_validate_key(RsaKey { n, e, d: [] })
     }
-    .Err("unrecognized RSA public key structure")
+    .Err("validation: unrecognized RSA public key structure")
 }
 
 fn der_encode_len(len: u64) -> Vec<u8> {
@@ -664,7 +664,7 @@ fn pkcs1_em(digest: Vec<u8>, k: u64) -> Result<Vec<u8>, str> {
     let prefix: Vec<u8> = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
     let t_len = prefix.len() + digest.len()
     if k < t_len + 11 {
-        return .Err("RSA key too small for SHA-256 signature")
+        return .Err("validation: RSA key too small for SHA-256 signature")
     }
     let em = Vec.new<u8>()
     em.push(0)
@@ -688,7 +688,7 @@ pub fn rsa_sign_sha256(private_key_pem: str, data: Vec<u8>) -> Result<Vec<u8>, s
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    if key.d.is_empty() { return .Err("RSA key has no private exponent") }
+    if key.d.is_empty() { return .Err("validation: RSA key has no private exponent") }
     if rsa_bit_length(key.n) < 2048 {
         return .Err("validation: refusing to sign with an RSA key below 2048 bits")
     }
@@ -733,14 +733,14 @@ fn split_canon(canon: str) -> Result<(str, str), str> {
         if parts[0] == "simple" || parts[0] == "relaxed" {
             return .Ok((parts[0].clone(), "simple"))
         }
-        return .Err("unknown DKIM canonicalization: ${canon}")
+        return .Err("validation: unknown DKIM canonicalization: ${canon}")
     }
     if parts.len() == 2
         && (parts[0] == "simple" || parts[0] == "relaxed")
         && (parts[1] == "simple" || parts[1] == "relaxed") {
         return .Ok((parts[0].clone(), parts[1].clone()))
     }
-    .Err("unknown DKIM canonicalization: ${canon}")
+    .Err("validation: unknown DKIM canonicalization: ${canon}")
 }
 
 // Canonicalize a body (everything after the blank line).
@@ -863,6 +863,72 @@ fn split_message(mime: str) -> (Vec<RawHeader>, str) {
     (headers, body)
 }
 
+// Strict header-block shape, checked before signing and
+// verifying: a blank-line separator must exist, continuation
+// lines only follow a header, and every other line is
+// "field-name:" with a printable-ASCII name and no whitespace
+// before the colon. Lines split_message would silently drop
+// (no colon), a leading continuation, or "From :" are exactly
+// where two parsers disagree about which headers exist --
+// the differential a forged header hides in.
+fn dkim_header_shape_ok(flat: str) -> Result<bool, str> {
+    let sep = find_opt(flat, "\r\n\r\n", 0)
+    if sep is .None {
+        return .Err("validation: message has no header/body separator")
+    }
+    let head = flat[0..(sep ?? 0)].clone()
+    if head.is_empty() {
+        return .Err("validation: message has no headers")
+    }
+    let seen_header = false
+    for line in head.split("\r\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !seen_header {
+                return .Err("validation: header block starts with a continuation line")
+            }
+            continue
+        }
+        let colon = find_opt(line, ":", 0)
+        if colon is .None || (colon ?? 0) == 0 {
+            return .Err("validation: malformed header line: ${sanitize_wire_text(line)}")
+        }
+        let at = colon ?? 0
+        let i: u64 = 0
+        loop {
+            if i >= at { break }
+            let b = line.byte(i)
+            if b < 33 || b > 126 {
+                return .Err("validation: malformed header name: ${sanitize_wire_text(line)}")
+            }
+            i = i + 1
+        }
+        seen_header = true
+    }
+    .Ok(true)
+}
+
+// Bare CR or LF (not part of CRLF) anywhere in the message.
+// Verify refuses these instead of normalizing: a bare-LF
+// header line is a second header to one parser and body text
+// to another.
+fn has_bare_crlf(mime: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= mime.len() { break }
+        let b = mime.byte(i)
+        if b == 10 && (i == 0 || mime.byte(i - 1) != 13) { return true }
+        if b == 13 && (i + 1 >= mime.len() || mime.byte(i + 1) != 10) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn count_header(headers: Vec<RawHeader>, name: str) -> u64 {
+    let n: u64 = 0
+    for h in headers { if h.name == name { n = n + 1 } }
+    n
+}
+
 // Header hash input: each named header canonicalized + CRLF,
 // bottom-most unused instance first, then the DKIM-Signature
 // header itself (b= empty) with no trailing CRLF.
@@ -899,14 +965,14 @@ fn ed25519_seed_from_key(text: str) -> Result<Vec<u8>, str> {
     if trimmed.contains("-----") {
         let der = match pem_decode(trimmed) {
             .Ok(v) => v,
-            .Err(m) => return .Err("cannot decode Ed25519 key: ${m}"),
+            .Err(m) => return .Err("validation: cannot decode Ed25519 key: ${m}"),
         }
         // PKCS#8: SEQ { version, algId, OCTET { OCTET seed } }
         let (tag, start, _, _) = match der_tlv(der, 0) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        if tag != 48 { return .Err("Ed25519 key is not a DER sequence") }
+        if tag != 48 { return .Err("validation: Ed25519 key is not a DER sequence") }
         let (_, p1) = match der_int(der, start) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
@@ -934,23 +1000,23 @@ fn ed25519_seed_from_key(text: str) -> Result<Vec<u8>, str> {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
-        if oct_tag != 4 { return .Err("Ed25519 PKCS#8 key has no octet string") }
+        if oct_tag != 4 { return .Err("validation: Ed25519 PKCS#8 key has no octet string") }
         let inner = der.slice(oct_start, oct_start + oct_len)
         let (inner_tag, inner_start, inner_len, _) = match der_tlv(inner, 0) {
             .Ok(v) => v,
             .Err(m) => return .Err(m.clone()),
         }
         if inner_tag != 4 || inner_len != 32 {
-            return .Err("Ed25519 seed must be 32 bytes")
+            return .Err("validation: Ed25519 seed must be 32 bytes")
         }
         return .Ok(inner.slice(inner_start, inner_start + inner_len))
     }
     let seed = match base64_decode(trimmed) {
         .Ok(v) => v,
-        .Err(m) => return .Err("Ed25519 key is not base64: ${m}"),
+        .Err(m) => return .Err("validation: Ed25519 key is not base64: ${m}"),
     }
     if seed.len() != 32 {
-        return .Err("Ed25519 seed must be 32 bytes, got ${seed.len()}")
+        return .Err("validation: Ed25519 seed must be 32 bytes, got ${seed.len()}")
     }
     .Ok(seed)
 }
@@ -965,7 +1031,7 @@ fn seed_array(seed: Vec<u8>) -> [u8; 32] {
 }
 
 pub fn dkim_ed25519_public_key(seed: Vec<u8>) -> Result<Vec<u8>, str> {
-    if seed.len() != 32 { return .Err("Ed25519 seed must be 32 bytes") }
+    if seed.len() != 32 { return .Err("validation: Ed25519 seed must be 32 bytes") }
     let out = Vec.new<u8>()
     for b in std.crypto.ed25519_public(seed_array(seed)) { out.push(b) }
     .Ok(out)
@@ -977,7 +1043,7 @@ fn dkim_algorithm_for(config: DkimConfig) -> Result<str, str> {
         return .Ok(want)
     }
     if !want.is_empty() {
-        return .Err("unknown DKIM algorithm: ${config.algorithm} (use rsa-sha256 or ed25519-sha256)")
+        return .Err("validation: unknown DKIM algorithm: ${config.algorithm} (use rsa-sha256 or ed25519-sha256)")
     }
     if config.private_key.contains("RSA") {
         return .Ok("rsa-sha256")
@@ -1035,16 +1101,21 @@ fn dkim_default_headers(headers: Vec<RawHeader>) -> Vec<str> {
 // DKIM-Signature header prepended. The input is normalized to
 // CRLF first; sign after final MIME building, before sending.
 pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
-    if config.domain.is_empty() || has_ctl(config.domain) || config.domain.contains(" ")
-        || config.domain.contains(";") || config.domain.contains("\t") {
-        return .Err("invalid DKIM domain: ${config.domain}")
+    // The same domain shape verify accepts (a dot, LDH labels,
+    // well-formed A-labels): signing for "localhost" or a fake
+    // "xn--a.com" would mint a signature no verifier here --
+    // or any DMARC evaluation -- can align.
+    if !dkim_domain_ok(lower(config.domain)) {
+        return .Err("validation: invalid DKIM domain: ${sanitize_wire_text(config.domain)}")
     }
-    if config.selector.is_empty() || has_ctl(config.selector) || config.selector.contains(" ")
-        || config.selector.contains(";") || config.selector.contains("\t") {
-        return .Err("invalid DKIM selector: ${config.selector}")
+    // One DNS label: a dotted selector would move the key
+    // lookup to a different name than s= appears to name.
+    if !is_dot_atom(config.selector) || config.selector.contains(".")
+        || config.selector.len() > 63 {
+        return .Err("validation: invalid DKIM selector: ${sanitize_wire_text(config.selector)}")
     }
     if config.private_key.is_empty() {
-        return .Err("DKIM private key is empty")
+        return .Err("validation: DKIM private key is empty")
     }
     let algo = match dkim_algorithm_for(config) {
         .Ok(v) => v,
@@ -1055,10 +1126,18 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         .Err(m) => return .Err(m.clone()),
     }
     let flat = to_crlf(mime)
+    let shape = dkim_header_shape_ok(flat)
+    if shape is .Err(m) { return .Err(m.clone()) }
     let (headers, body) = split_message(flat)
-    let has_from = false
-    for h in headers { if h.name == "from" { has_from = true } }
-    if !has_from { return .Err("cannot DKIM-sign a message with no From header") }
+    if count_header(headers, "from") == 0 {
+        return .Err("validation: cannot DKIM-sign a message with no From header")
+    }
+    if count_header(headers, "from") > 1 {
+        return .Err("validation: cannot DKIM-sign a message with multiple From headers")
+    }
+    if config.expires > 0 && config.timestamp > 0 && config.expires < config.timestamp {
+        return .Err("validation: DKIM expires precedes timestamp")
+    }
     let names = if config.headers.is_empty() {
         dkim_default_headers(headers)
     } else {
@@ -1066,13 +1145,23 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         for n in config.headers { list.push(lower(n.trim())) }
         list
     }
+    if names.len() > 20 {
+        return .Err("validation: too many DKIM signed headers")
+    }
+    let names_len: u64 = 0
     for n in names {
-        if !is_token(n) {
-            return .Err("invalid DKIM signed header name: ${n}")
+        if !is_token(n) || n.len() > 64 {
+            return .Err("validation: invalid DKIM signed header name: ${n}")
         }
+        names_len = names_len + n.len() + 1
+    }
+    if names_len > 256 {
+        // Keeps the folded DKIM-Signature header under the
+        // 998-octet line limit even with an RSA-4096 b= value.
+        return .Err("validation: DKIM signed header list is too long")
     }
     if !names.contains("from") {
-        return .Err("DKIM signed headers must include from")
+        return .Err("validation: DKIM signed headers must include from")
     }
     if config.oversign_from {
         // Oversign every signed singleton header, not just From:
@@ -1089,14 +1178,41 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
     let bh = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
     let sig = "DKIM-Signature: v=1; a=${algo}; c=${header_mode}/${body_mode}; d=${config.domain}; s=${config.selector};".clone()
     if !config.identity.is_empty() {
-        if has_ctl(config.identity) || config.identity.contains(";") || config.identity.contains(" ") {
-            return .Err("invalid DKIM identity: ${config.identity}")
+        let id_at = find_opt(config.identity, "@", 0)
+        let id_domain = match id_at {
+            .Some(at) => config.identity[at + 1..config.identity.len()].clone(),
+            .None => "".clone(),
+        }
+        let id_local = match id_at {
+            .Some(at) => config.identity[0..at].clone(),
+            .None => "".clone(),
+        }
+        let sign_domain = lower(config.domain)
+        let id_domain_lower = lower(id_domain)
+        if has_ctl(config.identity) || config.identity.contains(";")
+            || config.identity.contains(" ") || config.identity.contains("\t")
+            || !is_ascii(config.identity) || id_at is .None
+            || config.identity.len() > 254
+            || find_opt(config.identity, "@", (id_at ?? 0) + 1) is .Some(_)
+            || !is_dot_atom(id_local)
+            || !dkim_domain_ok(id_domain_lower)
+            || (id_domain_lower != sign_domain
+                && !id_domain_lower.ends_with(".${sign_domain}")) {
+            return .Err("validation: invalid DKIM identity: ${sanitize_wire_text(config.identity)}")
         }
         sig.push(" i=${config.identity};")
     }
     if config.timestamp > 0 { sig.push(" t=${config.timestamp};") }
     if config.expires > 0 { sig.push(" x=${config.expires};") }
     sig.push(" h=${std.text.join(names, ":")}; bh=${bh}; b=")
+    let sig_b64_estimate: u64 = if algo == "ed25519-sha256" { 88 } else { 684 }
+    if sig.len() + sig_b64_estimate > 950 {
+        // RSA-4096 signatures push the one-line header toward
+        // the 998-octet limit. Fold at tag boundaries before
+        // hashing, so the canonical form is exactly the folded
+        // header that goes on the wire.
+        sig = sig.replace("; ", ";\r\n ")
+    }
     let blob = dkim_header_blob(headers, names, sig, header_mode)
     let signature = Vec.new<u8>()
     if algo == "rsa-sha256" {
@@ -1156,9 +1272,13 @@ fn dkim_domain_ok(d: str) -> bool {
         || d.contains(";") || d.contains("@") || !d.contains(".") {
         return false
     }
-    for label in d.split(".") {
+    let labels = d.split(".")
+    for label in labels {
         if label.is_empty() || label.len() > 63 { return false }
         if label.starts_with("-") || label.ends_with("-") { return false }
+        if lower(label).starts_with("xn--") && !is_valid_punycode_label(label) {
+            return false
+        }
         let i: u64 = 0
         loop {
             if i >= label.len() { break }
@@ -1169,7 +1289,9 @@ fn dkim_domain_ok(d: str) -> bool {
             i = i + 1
         }
     }
-    true
+    // An all-numeric final label is an IP address or shorthand,
+    // never a signing domain.
+    !is_digits(labels[labels.len() - 1])
 }
 
 fn dkim_parse_u64_tag(tags: Vec<(str, str)>, name: str) -> Result<u64, str> {
@@ -1187,7 +1309,26 @@ fn dkim_parse_u64_tag(tags: Vec<(str, str)>, name: str) -> Result<u64, str> {
     try { .Ok(std.num.parse_u64(v)?) } catch { _ => .Err("validation: DKIM ${name}= is not a number") }
 }
 
-// Verify the first DKIM-Signature header against a public key as
+// DMARC DKIM alignment (RFC 7489): strict requires the From
+// domain to equal d= exactly; relaxed requires a shared
+// organizational domain, approximated here as the last two
+// labels. There is no public-suffix list in this package, so
+// relaxed alignment is wrong for multi-label public suffixes
+// (d=co.uk vs From evil.co.uk): callers under such suffixes
+// must use strict mode or their own PSL check. Invalid domains
+// never align.
+pub fn dmarc_dkim_aligned(from_domain: str, dkim_domain: str, strict: bool) -> bool {
+    let from_d = lower(from_domain.trim())
+    let dkim_d = lower(dkim_domain.trim())
+    if !dkim_domain_ok(from_d) || !dkim_domain_ok(dkim_d) { return false }
+    if strict { return from_d == dkim_d }
+    let from_labels = from_d.split(".")
+    let dkim_labels = dkim_d.split(".")
+    from_labels[from_labels.len() - 2] == dkim_labels[dkim_labels.len() - 2]
+        && from_labels[from_labels.len() - 1] == dkim_labels[dkim_labels.len() - 1]
+}
+
+// Verify the DKIM-Signature header against a public key as
 // published in DNS p= (base64 SPKI for RSA, base64 raw 32-byte
 // key for Ed25519; PEM also accepted for RSA). Returns Ok(false)
 // for a well-formed signature that does not verify, Err for a
@@ -1203,13 +1344,39 @@ pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
 // now_secs = 0 skips the expiry check (caller has no clock);
 // with a clock, x= in the past yields valid=false, expired=true.
 pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result<DkimVerifyResult, str> {
-    let flat = to_crlf(mime)
+    if public_key.trim().is_empty() {
+        // DNS-absent / revoked key (empty p=): fail closed with
+        // a named error, never a parse accident or a pass.
+        return .Err("validation: DKIM public key is empty (DNS record absent or revoked)")
+    }
+    if has_bare_crlf(mime) {
+        return .Err("validation: message contains a bare CR or LF")
+    }
+    let flat = mime.clone()
+    let shape = dkim_header_shape_ok(flat)
+    if shape is .Err(m) { return .Err(m.clone()) }
     let (headers, body) = split_message(flat)
+    if count_header(headers, "from") > 1 {
+        // RFC 5322 allows exactly one From. With two, the
+        // signature covers the bottom one while a MUA may
+        // display the top one: refuse the ambiguity outright,
+        // oversigned or not.
+        return .Err("validation: message has multiple From headers")
+    }
+    if count_header(headers, "dkim-signature") > 1 {
+        // This API verifies one signature against one caller-
+        // supplied key. With several signatures, silently taking
+        // the first lets an attacker prepend their own valid
+        // signature (foreign domain) over the real one and get
+        // Ok(true); which signature the key belongs to is
+        // ambiguous, so refuse rather than guess.
+        return .Err("validation: message has multiple DKIM-Signature headers; verify one signature at a time")
+    }
     let sig_raw = "".clone()
     for h in headers {
         if h.name == "dkim-signature" { sig_raw = h.raw.clone(); break }
     }
-    if sig_raw.is_empty() { return .Err("message has no DKIM-Signature header") }
+    if sig_raw.is_empty() { return .Err("validation: message has no DKIM-Signature header") }
     let colon = find_opt(sig_raw, ":", 0) ?? 0
     let unfolded = sig_raw[colon + 1..sig_raw.len()].clone().replace("\r\n", " ")
     let tags = dkim_parse_tags(unfolded)
@@ -1230,23 +1397,31 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
     if !q.is_empty() && q != "dns/txt" {
         return .Err("validation: unsupported DKIM q= method: ${q}")
     }
-    if dkim_tag(tags, "v") != "1" { return .Err("unsupported DKIM version") }
+    if dkim_tag(tags, "v") != "1" { return .Err("validation: unsupported DKIM version") }
     let domain = lower(dkim_tag(tags, "d"))
     if !dkim_domain_ok(domain) {
         return .Err("validation: DKIM d= is missing or not a domain")
     }
     let selector = dkim_tag(tags, "s")
-    if selector.is_empty() || !is_token(selector) {
+    if selector.is_empty() || !is_token(selector) || selector.len() > 63 {
         return .Err("validation: DKIM s= is missing or invalid")
     }
     let identity = lower(dkim_tag(tags, "i"))
     if !identity.is_empty() {
+        // Exactly one @: "a@evil.com@example.com" must not
+        // pass the subdomain check on its tail.
         let at = find_opt(identity, "@", 0)
-        if at is .None {
-            return .Err("validation: DKIM i= has no @domain")
+        if at is .None || (at ?? 0) == 0
+            || find_opt(identity, "@", (at ?? 0) + 1) is .Some(_)
+            || has_ctl(identity) || identity.contains(" ")
+            || identity.contains("\t") || !is_ascii(identity)
+            || identity.len() > 254
+            || !is_dot_atom(identity[0..(at ?? 0)].clone()) {
+            return .Err("validation: DKIM i= is not a valid identity")
         }
         let i_domain = identity[(at ?? 0) + 1..identity.len()].clone()
-        if i_domain != domain && !i_domain.ends_with(".${domain}") {
+        if !dkim_domain_ok(i_domain)
+            || (i_domain != domain && !i_domain.ends_with(".${domain}")) {
             return .Err("validation: DKIM i= domain is not within d=")
         }
     }
@@ -1265,27 +1440,26 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
         valid: false, domain: domain.clone(), selector: selector.clone(),
         identity: identity.clone(), aligned_from: false, expired: false,
     }
-    // Relaxed From alignment against d=.
+    // Relaxed From alignment against d=. The address is
+    // parsed, not scanned for the first "@": a display name
+    // like "\"x@example.com\" <ana@evil.com>" must not align
+    // on the quoted text. An unparseable From never aligns.
     for h in headers {
         if h.name == "from" {
-            let raw = lower(h.raw)
-            let at = find_opt(raw, "@", 0)
-            if at is .Some(i) {
-                let rest = raw[i + 1..raw.len()].clone()
-                let from_domain = "".clone()
-                let j: u64 = 0
-                loop {
-                    if j >= rest.len() { break }
-                    let b = rest.byte(j)
-                    let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
-                        || b == 45 || b == 46
-                    if !ok { break }
-                    from_domain.push(rest[j..j + 1])
-                    j = j + 1
+            let colon_at = find_opt(h.raw, ":", 0) ?? 0
+            let value = h.raw[colon_at + 1..h.raw.len()].clone()
+                .replace("\r\n", " ").trim().clone()
+            match parse_address(value) {
+                .Ok(addr) => {
+                    let at = find_opt(addr.email, "@", 0)
+                    if at is .Some(i) {
+                        let from_domain = lower(addr.email[i + 1..addr.email.len()].clone())
+                        if dmarc_dkim_aligned(from_domain, domain, false) {
+                            result.aligned_from = true
+                        }
+                    }
                 }
-                if from_domain == domain || from_domain.ends_with(".${domain}") {
-                    result.aligned_from = true
-                }
+                .Err(_) => (),
             }
             break
         }
@@ -1294,9 +1468,14 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
         result.expired = true
         return .Ok(result)
     }
+    if t_stamp > 0 && now_secs > 0 && t_stamp > now_secs + 86400 {
+        // Signed more than a day in the future: not valid yet,
+        // whatever the cryptography says.
+        return .Ok(result)
+    }
     let algo = lower(dkim_tag(tags, "a"))
     if algo != "rsa-sha256" && algo != "ed25519-sha256" {
-        return .Err("unsupported DKIM algorithm: ${algo}")
+        return .Err("validation: unsupported DKIM algorithm: ${algo}")
     }
     let (header_mode, body_mode) = match split_canon(dkim_tag(tags, "c")) {
         .Ok(v) => v,
@@ -1308,7 +1487,15 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
         if !name.is_empty() { names.push(name) }
     }
     if !names.contains("from") {
-        return .Err("DKIM signature does not sign From")
+        return .Err("validation: DKIM signature does not sign From")
+    }
+    if names.len() > 100 {
+        return .Err("validation: DKIM h= lists too many headers")
+    }
+    for n in names {
+        if !is_token(n) || n.len() > 64 {
+            return .Err("validation: DKIM h= contains an invalid header name")
+        }
     }
     let bh = dkim_tag(tags, "bh").replace(" ", "").replace("\t", "")
     let body_hash = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
@@ -1342,10 +1529,10 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
     }
     let public = match base64_decode(public_key.trim()) {
         .Ok(v) => v,
-        .Err(m) => return .Err("cannot decode Ed25519 public key: ${m}"),
+        .Err(m) => return .Err("validation: cannot decode Ed25519 public key: ${m}"),
     }
     if public.len() != 32 {
-        return .Err("Ed25519 public key must be 32 bytes, got ${public.len()}")
+        return .Err("validation: Ed25519 public key must be 32 bytes, got ${public.len()}")
     }
     if signature.len() != 64 { return .Ok(result) }
     let digest = sha256_vec(std.bytes.of_str(blob))
@@ -1354,24 +1541,31 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
 }
 
 fn dkim_empty_b(sig_raw: str) -> str {
-    // Find the b= tag: start of value, or after "; b=" / ";b=".
-    let lower_raw = lower(sig_raw)
-    let at = find_opt(lower_raw, "; b=", 0)
-    let value_start: u64 = 0
-    if at is .Some(pos) {
-        value_start = pos + 4
-    } else {
-        let at2 = find_opt(lower_raw, ";b=", 0)
-        if at2 is .Some(pos2) {
-            value_start = pos2 + 3
-        } else {
-            return sig_raw.clone()
+    // Find the b= tag wherever it sits: after the colon or a
+    // ";", with any folding whitespace around the ";" , the
+    // name and the "=". Everything before the value and from
+    // the next ";" on is preserved byte for byte; the value
+    // (including surrounding whitespace) is deleted, per
+    // RFC 6376. A signature folded before b= (";\r\n b=...")
+    // verifies exactly like the one-line form under relaxed
+    // canonicalization, and byte-exactly under simple.
+    let colon = find_opt(sig_raw, ":", 0)
+    let pos = match colon { .Some(at) => at + 1, .None => 0 }
+    loop {
+        // One tag segment: [pos, next ";" or end).
+        let semi = find_opt(sig_raw, ";", pos)
+        let seg_end = match semi { .Some(at) => at, .None => sig_raw.len() }
+        let segment = sig_raw[pos..seg_end].clone()
+        let eq = find_opt(segment, "=", 0)
+        if eq is .Some(eq_at) {
+            let name = lower(segment[0..eq_at].trim())
+            if name == "b" {
+                let value_start = pos + eq_at + 1
+                return "${sig_raw[0..value_start]}${sig_raw[seg_end..sig_raw.len()]}"
+            }
         }
+        if semi is .None { break }
+        pos = seg_end + 1
     }
-    // The b= value runs to the next ";" or the end of the header.
-    let semi = find_opt(sig_raw, ";", value_start)
-    if semi is .Some(end) {
-        return "${sig_raw[0..value_start]}${sig_raw[end..sig_raw.len()]}"
-    }
-    sig_raw[0..value_start].clone()
+    sig_raw.clone()
 }

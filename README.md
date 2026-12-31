@@ -14,11 +14,12 @@ packages.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-mail@v0.2.0 --name bloodstack_mail
+No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_mail", source: .Path { path: "../bloodstack-mail" }, caps: [.Fs, .Net, .Random], allow_ffi: true }
 ```
 
-Or vendor the package and add it as a path dependency in `package.blood`.
 Your root program provides the runtime layers once:
 
 ```blood
@@ -69,8 +70,14 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 ```
 
-`send` fills in `Date` and `Message-ID` when you leave them empty and
-returns the server's final `250` text.
+`send` fills in `Date` (range-checked), a random `Message-ID` and a
+random MIME boundary from fresh OS entropy when you leave them empty
+(fail-closed: no entropy, no send; identical messages get different
+IDs and boundaries, so body content cannot predict the delimiter),
+and returns the server's final `250` text. `prepare_mime_random`
+is that send-path preparation; `prepare_mime`/`build_mime` stay
+deterministic for mocks and golden tests, and a caller-set
+`boundary`/`message_id` is honoured after validation.
 
 ## Configuration
 
@@ -78,7 +85,9 @@ returns the server's final `250` text.
 |---|---|---|
 | `host` | `127.0.0.1` | DNS name, IPv4 or IPv6 literal; every resolved address is tried |
 | `port` | `587` | submission port |
-| `username` / `password` | empty | empty username skips AUTH |
+| `username` / `password` | empty | empty username skips AUTH; password/token without username is a config error |
+| `allow_insecure_plain` | `false` | opt-in: credentials over `plain` to a non-loopback host (default: loopback only) |
+| `allow_password_fallback` | `false` | opt-in: `auth: auto` with a token may fall back to password auth when no OAuth2 mechanism is offered |
 | `helo` | `localhost` | name sent with EHLO/HELO |
 | `tls` | `starttls` | `starttls` (required upgrade), `implicit` (TLS from connect, port 465 style), or `plain` (local relays only) |
 | `auth` | `auto` | `auto` picks XOAUTH2/OAUTHBEARER when `oauth_token` is set and offered, else PLAIN, LOGIN, then CRAM-MD5; or force `plain`, `login`, `cram-md5`, `xoauth2`, `oauthbearer`, `none` |
@@ -86,7 +95,7 @@ returns the server's final `250` text.
 | `dkim_domain` / `dkim_selector` / `dkim_private_key` | empty | set all three to DKIM-sign every message (see DKIM below) |
 | `dkim_algorithm` | from key | `rsa-sha256` or `ed25519-sha256` |
 | `dkim_canonicalization` | `relaxed/relaxed` | or `simple/simple`, or a mix |
-| `tls_server_name` | host | SNI and certificate name override |
+| `tls_server_name` | host | SNI **and the authenticated certificate identity** — setting it means trusting that name for `host` |
 | `tls_root_pem` | system roots | path to a PEM trust anchor file |
 | `connect_timeout_ms` | `10000` | bound on each connect attempt, per resolved address |
 | `read_timeout_ms` | `30000` | bound on waiting for the next chunk of a reply, and on the TLS handshake |
@@ -96,14 +105,20 @@ With `tls: "starttls"` the client refuses to continue when the server
 does not offer STARTTLS, and credentials are never sent on a connection
 that was supposed to be encrypted but is not. The TLS handshake seed
 is 32 fresh bytes from the operating system's random source on every
-connection; if that source fails, the connection is refused rather
-than seeded from anything predictable. EHLO extensions are parsed
+connection; if that source fails, returns the wrong length, or
+returns a degenerate low-entropy pattern, the connection is refused
+rather than seeded from anything predictable. EHLO extensions are parsed
 and enforced: STARTTLS as above, AUTH mechanisms only as advertised
 (including the legacy `AUTH=PLAIN` spelling), the advertised `SIZE`
 limit checked against the built message before `MAIL FROM` (which
 then declares `SIZE=`), and 8-bit message data refused unless
 `8BITMIME` was offered (declared as `BODY=8BITMIME`). A malformed
-`SIZE` value is an error, never read as unlimited. Timeout values
+`SIZE` value (including the defensive `SIZE=<n>` spelling, and
+contradictory duplicate `SIZE` lines, and parameterised
+`STARTTLS`/`8BITMIME` lines) is an error, never read as unlimited,
+and the capability set is validated before STARTTLS and before
+AUTH, so malformed caps abort the dialogue before any credential
+is sent. Timeout values
 must be 1..600000 ms; zero is rejected rather than meaning "wait
 forever", and a timed-out connect, read or write surfaces as an
 error naming the timeout. The same three timeout fields exist on
@@ -113,7 +128,8 @@ error naming the timeout. The same three timeout fields exist on
 
 `Message` fields: `from`, `to`, `cc`, `bcc`, `reply_to`, `subject`,
 `text`, `html`, `attachments`, `headers` (custom `Vec<(str, str)>`),
-`date`, `message_id`, `boundary` (set it for deterministic output).
+`date`, `message_id`, `boundary` (set it for deterministic output;
+left empty on the send path, the boundary and Message-ID are random).
 
 - Text plus HTML becomes `multipart/alternative`; attachments wrap the
   body in `multipart/mixed` with base64 parts wrapped at 76 columns.
@@ -130,8 +146,40 @@ error naming the timeout. The same three timeout fields exist on
   bytes are rejected with an error, never sanitized silently.
   Custom headers may not override a header the builder owns (From,
   To, Bcc, Subject, Content-Type, DKIM-Signature, and friends),
-  attachment content types are a plain `type/subtype` pair, and a
-  caller-supplied `message_id` uses the `<...>` form.
+  attachment content types are a plain `type/subtype` pair, a
+  caller-supplied `date` must be a real RFC 5322 date-time (real
+  month/day/clock, leap years honoured), `message_id` must be
+  `<dot-atom@domain>`, `boundary` must be RFC 2046 bchars, and
+  config `host`/`helo`/`tls_server_name` must be an LDH hostname
+  (no underscore or wildcard; `xn--` labels must be well-formed
+  punycode), a canonical IPv4 address (no inet_aton shorthand
+  such as `127.1` or `0177.0.0.1`), or a strict IPv6 literal.
+  SMTP replies are framed by CRLF only -- bare LF/CR, control
+  bytes and bidi characters in a reply are protocol errors, an
+  enhanced status code whose class contradicts the reply code
+  is ignored, and a parameterised `STARTTLS FOO` / `STARTTLS=1`
+  never reads as STARTTLS offered. An IMAP literal length past
+  the response budget (or overflowing) never parses as "no
+  literal", a literal marker on a continuation/tagged line or
+  bare CR/LF/control/bidi outside a literal is a `BAD` desync,
+  and a tagged `BAD`/unknown status kills the session (`NO`
+  leaves it usable).
+- Differential hardening: a display name containing an
+  encoded-word is encoded whole (never quoted-verbatim for a
+  MUA to decode), header values with a token too long to fold
+  use encoded-words, and long `Content-Disposition` /
+  `DKIM-Signature` headers fold at parameter/tag boundaries --
+  no emitted header line exceeds 998 octets. The pure SMTP/IMAP
+  command builders strip command-breaking bytes (CRLF, spaces,
+  angle brackets, unsafe tags/sequence sets/flags) so they are
+  safe to call directly. Buffered unsolicited SMTP reply data
+  before a command is a desync error, never consumed as the
+  next reply; a stale/garbage IMAP response line is `BAD`.
+  Server error text is credential-redacted (`redact_secrets`):
+  a server echoing the password, OAuth2 token, or SASL blob
+  back in a failure reply does not leak it into caller logs.
+  Bearer tokens containing a space and trivial CRAM-MD5
+  challenges (< 8 bytes) are refused.
 
 Build the wire format without sending:
 
@@ -197,7 +245,15 @@ base64 raw key for Ed25519); DNS lookup and DMARC alignment are
 the caller's job. The RSA private operation is a pure-Blood
 Montgomery modexp — correct, but not constant-time, so do not
 sign with a key whose use an attacker can time precisely. For
-receiver compatibility, dual-signing (one RSA selector, one
+`dkim_verify` is strict about message shape: bare CR/LF,
+malformed header lines, a leading continuation, whitespace
+before a header colon, and multiple `From` headers are
+refused rather than normalized or silently dropped, a future
+`t=` (over a day ahead) is not valid, `i=` must have exactly
+one `@` inside `d=`, and `aligned_from` parses the From
+addr-spec (a quoted display name cannot fake alignment). A
+`b=` tag folded onto its own line verifies like the one-line
+form. For receiver compatibility, dual-signing (one RSA selector, one
 Ed25519 selector) is the usual deployment; call `dkim_sign` twice
 or send with one algorithm configured.
 
@@ -313,7 +369,11 @@ bloodstack_mail.format_address(bloodstack_mail.named("Ana", "ana@example.com"))
 ```
 
 Validation covers local-part characters and length, dot rules, domain
-labels, and a letters-only final label. Quoted local parts and address
+labels, and a letters-only or well-formed punycode (`xn--p1ai`) final
+label; a raw non-ASCII (homograph) domain is refused. `parse_address`
+parses exactly one mailbox: a second addr-spec, group, comment or
+route in the display-name position is refused, and a quoted name must
+be one well-formed quoted-string. Quoted local parts and address
 literals are not accepted.
 
 ## Protocol helpers
@@ -368,20 +428,41 @@ pair.
   scope for FETCH.
 - TLS certificate verification uses system roots or `tls_root_pem`;
   there is no option to skip verification.
-- Plain mode exists for local relays; use STARTTLS or implicit TLS
-  anywhere else. Credentials and OAuth2 tokens are never sent on a
-  connection that was supposed to be encrypted but is not.
+- Plain mode exists for local relays; credentials over plain are
+  loopback-only unless `allow_insecure_plain` is set explicitly
+  (SMTP and IMAP, including AUTHENTICATE and LOGINDISABLED), and a
+  configured OAuth2 token never silently downgrades to password
+  auth when the server hides XOAUTH2/OAUTHBEARER
+  (`allow_password_fallback` opts in). PREAUTH sessions are not
+  treated as the configured user unless `allow_preauth` is set.
+- Errors carry a category prefix (`config:`, `protocol:`,
+  `auth:`, `tls:`, `budget:`, `validation:`, `transport:`);
+  `mail_error_category` extracts it (every error this package
+  returns carries one), `classify_smtp_code` /
+  `classify_imap_failure` /
+  `classify_smtp_failure` classify retryability (a failure after
+  the DATA terminator is `unknown`), and `stable_message_id`
+  derives a retry-stable Message-ID from an idempotency key.
+  There is no persistent outbox/queue in this package.
+- DKIM `dkim_verify` checks one signature; use
+  `dkim_verify_detailed` for domain/selector/identity, relaxed
+  From alignment and expiry. Duplicate tags and `l=` are refused,
+  all signed singleton headers are oversigned, RSA signing needs
+  >= 2048 bits. No SPF/DMARC evaluation or DNS lookup.
 - SMTP AUTH runs only when the server advertised the mechanism in
   its EHLO reply, so a HELO-only server cannot be authenticated to.
-  Read and write timeouts bound waiting without progress: a peer
-  that keeps trickling bytes can hold a reply open, bounded by the
-  reply and response size caps.
+  Read/write timeouts bound waiting without progress on a
+  wall-clock deadline, and replies also have a total deadline
+  that caps each chunk wait at the remaining budget, so a
+  trickling peer cannot hold a reply open past it. DNS
+  resolution itself has no timeout knob in Blood's stdlib, so a
+  hung resolver is bounded only by the OS resolver.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 61 tests, including deterministic SMTP/IMAP parser
+blood test    # 104 tests, including deterministic SMTP/IMAP parser
               # fuzz and reply/message budget caps (fuzz_tests.blood);
               # the live tests are env-gated, see tests.blood
 cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues
