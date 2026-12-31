@@ -1,0 +1,291 @@
+namespace bloodstack_mail
+
+fn sample() -> Message {
+    Message {
+        from: named("Ana", "ana@example.com"),
+        to: [named("Budi", "budi@example.com")],
+        subject: "Hello",
+        text: "Hi Budi",
+        date: format_date(0),
+        message_id: "<t1@example.com>",
+        boundary: "testb",
+    }
+}
+
+fn ok_str(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(m) => "ERR:${m}" }
+}
+
+test "valid addresses" {
+    assert is_valid_address("ana@example.com")
+    assert is_valid_address("ana.putri+tag@mail.example.co.id")
+    assert is_valid_address("a_b-c@sub.domain.org")
+}
+
+test "invalid addresses" {
+    assert !is_valid_address("ana.example.com")
+    assert !is_valid_address("ana@")
+    assert !is_valid_address("@example.com")
+    assert !is_valid_address("ana@example")
+    assert !is_valid_address(".ana@example.com")
+    assert !is_valid_address("ana..x@example.com")
+    assert !is_valid_address("ana@-example.com")
+    assert !is_valid_address("ana@example.c")
+    assert !is_valid_address("ana b@example.com")
+    assert !is_valid_address("ana@example.com\r\nBcc: x@y.zz")
+    assert !is_valid_address("ana@@example.com")
+}
+
+test "parse and format address" {
+    let a = parse_address("Ana Putri <ana@example.com>")
+    assert match a { .Ok(v) => v.name == "Ana Putri" && v.email == "ana@example.com", .Err(_) => false }
+    let b = parse_address("\"Budi\" <budi@example.com>")
+    assert match b { .Ok(v) => v.name == "Budi", .Err(_) => false }
+    let c = parse_address("bare@example.com")
+    assert match c { .Ok(v) => v.name.is_empty() && v.email == "bare@example.com", .Err(_) => false }
+    assert parse_address("not an address") is .Err(_)
+    assert format_address(named("Ana", "ana@example.com")) == "\"Ana\" <ana@example.com>"
+    assert format_address(address("ana@example.com")) == "ana@example.com"
+}
+
+test "base64 encoding" {
+    assert base64_text("") == ""
+    assert base64_text("f") == "Zg=="
+    assert base64_text("fo") == "Zm8="
+    assert base64_text("foo") == "Zm9v"
+    assert base64_text("hello world") == "aGVsbG8gd29ybGQ="
+}
+
+test "base64 wrapped at 76" {
+    let data = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        data.push(97)
+        i = i + 1
+    }
+    let wrapped = base64_wrapped(data)
+    for line in wrapped.split("\r\n") {
+        assert line.len() <= 76
+    }
+    assert wrapped.contains("\r\n")
+}
+
+test "header encoding" {
+    assert encode_header("plain subject") == "plain subject"
+    // "Halo é" in UTF-8, base64 of the raw bytes
+    assert encode_header("Halo é") == "=?UTF-8?B?SGFsbyDDqQ==?="
+}
+
+test "crlf and dot stuffing" {
+    assert to_crlf("a\nb\r\nc\rd") == "a\r\nb\r\nc\r\nd"
+    assert dot_stuff("one\n.two\n..three") == "one\r\n..two\r\n...three"
+    assert dot_stuff(".first") == "..first"
+}
+
+test "date formatting" {
+    assert format_date(0) == "Thu, 01 Jan 1970 00:00:00 +0000"
+    assert format_date(1700000000) == "Tue, 14 Nov 2023 22:13:20 +0000"
+}
+
+test "mime text only" {
+    let mime = ok_str(build_mime(sample()))
+    assert mime.contains("From: \"Ana\" <ana@example.com>\r\n")
+    assert mime.contains("To: \"Budi\" <budi@example.com>\r\n")
+    assert mime.contains("Subject: Hello\r\n")
+    assert mime.contains("Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n")
+    assert mime.contains("Message-ID: <t1@example.com>\r\n")
+    assert mime.contains("MIME-Version: 1.0\r\n")
+    assert mime.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert mime.contains("Hi Budi")
+    assert !mime.contains("multipart")
+}
+
+test "mime html alternative" {
+    let msg = sample()
+    msg.html = "<p>Hi <b>Budi</b></p>".clone()
+    let mime = ok_str(build_mime(msg))
+    assert mime.contains("Content-Type: multipart/alternative; boundary=\"testb-alt\"")
+    assert mime.contains("--testb-alt\r\nContent-Type: text/plain")
+    assert mime.contains("Content-Type: text/html; charset=utf-8")
+    assert mime.contains("<p>Hi <b>Budi</b></p>")
+    assert mime.contains("--testb-alt--")
+}
+
+test "mime attachment base64" {
+    let msg = sample()
+    msg.attachments = [attachment("note.txt", "text/plain", std.bytes.of_str("hello"))]
+    let mime = ok_str(build_mime(msg))
+    assert mime.contains("Content-Type: multipart/mixed; boundary=\"testb-mixed\"")
+    assert mime.contains("Content-Disposition: attachment; filename=\"note.txt\"")
+    assert mime.contains("Content-Transfer-Encoding: base64")
+    assert mime.contains("aGVsbG8=")
+    assert mime.contains("--testb-mixed--")
+}
+
+test "mime non-ascii body is base64" {
+    let msg = sample()
+    msg.text = "Halo é".clone()
+    msg.subject = "Halo é".clone()
+    let mime = ok_str(build_mime(msg))
+    assert mime.contains("Subject: =?UTF-8?B?SGFsbyDDqQ==?=")
+    assert mime.contains("Content-Transfer-Encoding: base64")
+    assert mime.contains("SGFsbyDDqQ==")
+}
+
+test "bcc is envelope only" {
+    let msg = sample()
+    msg.bcc = [address("hidden@example.com")]
+    let mime = ok_str(build_mime(msg))
+    assert !mime.contains("hidden@example.com")
+    assert recipients(msg).len() == 2
+}
+
+test "header injection rejected" {
+    let msg = sample()
+    msg.subject = "Hi\r\nBcc: evil@example.com".clone()
+    assert build_mime(msg) is .Err(_)
+    let msg2 = sample()
+    msg2.to = [address("not-valid")]
+    assert build_mime(msg2) is .Err(_)
+    let msg3 = sample()
+    msg3.to = []
+    assert build_mime(msg3) is .Err(_)
+}
+
+test "reply parsing" {
+    let r = parse_reply("250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH LOGIN PLAIN\r\n")
+    assert match r { .Ok(v) => v.code == 250 && v.lines.len() == 3, .Err(_) => false }
+    let caps = match r { .Ok(v) => capabilities(v), .Err(_) => [] }
+    assert has_capability(caps, "STARTTLS")
+    assert has_capability(caps, "AUTH")
+    assert !has_capability(caps, "SIZE")
+    let mechs = auth_mechanisms(caps)
+    assert mechs.contains("LOGIN")
+    assert mechs.contains("PLAIN")
+    assert parse_reply("garbage") is .Err(_)
+    assert reply_complete("250 Ok\r\n")
+    assert !reply_complete("250-more\r\n")
+    assert reply_complete("250-more\r\n250 done\r\n")
+}
+
+test "auth command encoding" {
+    // AUTH PLAIN payload is \0user\0pass
+    assert auth_plain_cmd("user", "pass") == "AUTH PLAIN AHVzZXIAcGFzcw==\r\n"
+    assert auth_login_user("user") == "dXNlcg==\r\n"
+    assert auth_login_pass("pass") == "cGFzcw==\r\n"
+    assert match choose_auth("auto", ["LOGIN", "PLAIN"]) { .Ok(v) => v == "plain", .Err(_) => false }
+    assert match choose_auth("auto", ["LOGIN"]) { .Ok(v) => v == "login", .Err(_) => false }
+    assert choose_auth("plain", ["LOGIN"]) is .Err(_)
+}
+
+test "mock starttls auth plain dialogue" {
+    let config = Config {
+        host: "smtp.example.com", port: 587,
+        username: "ana@example.com", password: "secret",
+        helo: "example.com", tls: "starttls", auth: "auto",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH LOGIN PLAIN\r\n",
+        "220 go tls\r\n",
+        "250-smtp.example.com\r\n250 AUTH LOGIN PLAIN\r\n",
+        "235 ok\r\n",
+        "250 ok\r\n",
+        "250 ok\r\n",
+        "354 go\r\n",
+        "250 queued\r\n",
+    ]
+    let sent_r = run_mock(config, sample(), replies)
+    assert sent_r is .Ok(_)
+    let sent = match sent_r { .Ok(v) => v, .Err(_) => [] }
+    assert sent[0] == "EHLO example.com\r\n"
+    assert sent[1] == "STARTTLS\r\n"
+    assert sent[2] == "EHLO example.com\r\n"
+    assert sent[3].starts_with("AUTH PLAIN ")
+    assert sent[4] == "MAIL FROM:<ana@example.com>\r\n"
+    assert sent[5] == "RCPT TO:<budi@example.com>\r\n"
+    assert sent[6] == "DATA\r\n"
+    assert sent[7].contains("Subject: Hello")
+    assert sent[7].ends_with("\r\n.\r\n")
+    assert sent[8] == "QUIT\r\n"
+}
+
+test "mock auth login dialogue" {
+    let config = Config {
+        host: "127.0.0.1", port: 25,
+        username: "user", password: "pass",
+        helo: "example.com", tls: "plain", auth: "login",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH LOGIN\r\n",
+        "334 VXNlcm5hbWU6\r\n",
+        "334 UGFzc3dvcmQ6\r\n",
+        "235 ok\r\n",
+        "250 ok\r\n",
+        "250 ok\r\n",
+        "354 go\r\n",
+        "250 queued\r\n",
+    ]
+    let sent_r = run_mock(config, sample(), replies)
+    assert sent_r is .Ok(_)
+    let sent = match sent_r { .Ok(v) => v, .Err(_) => [] }
+    assert sent[1] == "AUTH LOGIN\r\n"
+    assert sent[2] == "dXNlcg==\r\n"
+    assert sent[3] == "cGFzcw==\r\n"
+}
+
+test "mock starttls required but not offered" {
+    let config = Config { host: "smtp.example.com", helo: "example.com", tls: "starttls" }
+    let replies: Vec<str> = ["220 ready\r\n", "250 smtp.example.com\r\n"]
+    assert run_mock(config, sample(), replies) is .Err(_)
+}
+
+test "mock rcpt rejection surfaces" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250 localhost\r\n",
+        "250 ok\r\n",
+        "550 no such user\r\n",
+    ]
+    let r = run_mock(config, sample(), replies)
+    assert match r { .Err(m) => m.contains("550"), .Ok(_) => false }
+}
+
+test "mock dot stuffing in payload" {
+    let msg = sample()
+    msg.text = "line\n.hidden".clone()
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    let replies: Vec<str> = [
+        "220 ready\r\n", "250 localhost\r\n", "250 ok\r\n",
+        "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent_r = run_mock(config, msg, replies)
+    let sent = match sent_r { .Ok(v) => v, .Err(_) => [] }
+    assert sent[4].contains("\r\n..hidden")
+}
+
+test "live send (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_PORT") ?? "2525"
+            let config = Config {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 2525 },
+                username: std.sys.Env.var("MAIL_TEST_USER") ?? "",
+                password: std.sys.Env.var("MAIL_TEST_PASS") ?? "",
+                helo: "example.com",
+                tls: std.sys.Env.var("MAIL_TEST_TLS") ?? "plain",
+                tls_root_pem: std.sys.Env.var("MAIL_TEST_ROOT") ?? "",
+                tls_server_name: std.sys.Env.var("MAIL_TEST_NAME") ?? "",
+                auth: "auto",
+            }
+            let result = send(config, sample())
+            match result { .Ok(v) => std.sys.Stdio.write_out("live ok: ${v}\n")?, .Err(m) => std.sys.Stdio.write_out("live err: ${m}\n")? }
+            assert result is .Ok(_)
+        }
+    }
+}

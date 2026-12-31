@@ -1,0 +1,13 @@
+Package {
+    name: "bloodstack_mail"
+    version: "0.1.0"
+    entry: "bloodstack_mail.main"
+    ffi: Ffi {}
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

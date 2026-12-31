@@ -1,0 +1,55 @@
+namespace bloodstack_mail
+
+// Example: build a message, print the MIME, then run the SMTP
+// dialogue against a scripted mock server. Swap run_mock for send()
+// with a real Config to deliver mail.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = Message {
+        from: named("Ana", "ana@example.com"),
+        to: [named("Budi", "budi@example.com")],
+        subject: "Halo dari Blood",
+        text: "Halo Budi,\nini email teks biasa.\n.\nBaris titik di atas aman.",
+        html: "<p>Halo <b>Budi</b>, ini versi HTML.</p>",
+        attachments: [attachment("catatan.txt", "text/plain", std.bytes.of_str("isi lampiran\n"))],
+        date: format_date(0),
+        message_id: "<contoh-1@example.com>",
+        boundary: "contoh",
+    }
+    let mime = match build_mime(msg) { .Ok(v) => v, .Err(m) => "error: ${m}" }
+    std.sys.Stdio.write_out("${mime}\n")?
+
+    let config = Config {
+        host: "smtp.example.com",
+        port: 587,
+        username: "ana@example.com",
+        password: "secret",
+        helo: "example.com",
+        tls: "starttls",
+        auth: "auto",
+    }
+    let replies: Vec<str> = [
+        "220 smtp.example.com ready\r\n",
+        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH LOGIN PLAIN\r\n",
+        "220 2.0.0 Ready to start TLS\r\n",
+        "250-smtp.example.com\r\n250 AUTH LOGIN PLAIN\r\n",
+        "235 2.7.0 Authentication successful\r\n",
+        "250 2.1.0 Ok\r\n",
+        "250 2.1.5 Ok\r\n",
+        "354 End data with <CR><LF>.<CR><LF>\r\n",
+        "250 2.0.0 Ok: queued\r\n",
+    ]
+    match run_mock(config, msg, replies) {
+        .Ok(sent) => {
+            std.sys.Stdio.write_out("--- SMTP dialogue (mock) ---\n")?
+            for line in sent {
+                if line.len() > 200 {
+                    std.sys.Stdio.write_out("[message payload, ${line.len()} bytes]\n")?
+                } else {
+                    std.sys.Stdio.write_out(line)?
+                }
+            }
+        }
+        .Err(m) => std.sys.Stdio.write_out("mock error: ${m}\n")?,
+    }
+}

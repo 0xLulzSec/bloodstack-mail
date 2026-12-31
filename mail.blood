@@ -1,0 +1,1026 @@
+namespace bloodstack_mail
+
+// bloodstack-mail: SMTP client + MIME builder in pure Blood.
+// EHLO/HELO, STARTTLS or implicit TLS, AUTH PLAIN/LOGIN,
+// text+HTML multipart/alternative, attachments as base64.
+// See README for the full API and limits.
+
+pub struct Address {
+    name: str = "",
+    email: str = "",
+}
+
+pub struct Attachment {
+    filename: str = "",
+    content_type: str = "application/octet-stream",
+    data: Vec<u8> = [],
+}
+
+pub struct Message {
+    from: Address = Address {},
+    to: Vec<Address> = [],
+    cc: Vec<Address> = [],
+    bcc: Vec<Address> = [],
+    reply_to: Address = Address {},
+    subject: str = "",
+    text: str = "",
+    html: str = "",
+    attachments: Vec<Attachment> = [],
+    headers: Vec<(str, str)> = [],
+    date: str = "",
+    message_id: str = "",
+    boundary: str = "",
+}
+
+pub struct Config {
+    host: str = "127.0.0.1",
+    port: u64 = 587,
+    username: str = "",
+    password: str = "",
+    helo: str = "localhost",
+    // "starttls" (default, required), "implicit" (TLS from connect,
+    // typically port 465), or "plain" (no TLS; only for local relays).
+    tls: str = "starttls",
+    // "auto" (PLAIN if offered, else LOGIN), "plain", "login", "none".
+    auth: str = "auto",
+    tls_server_name: str = "",
+    tls_root_pem: str = "",
+}
+
+pub fn address(email: str) -> Address { Address { email: email.clone() } }
+
+pub fn named(name: str, email: str) -> Address {
+    Address { name: name.clone(), email: email.clone() }
+}
+
+pub fn attachment(filename: str, content_type: str, data: Vec<u8>) -> Attachment {
+    Attachment { filename: filename.clone(), content_type: content_type.clone(), data: data.clone() }
+}
+
+// ---------- small helpers ----------
+
+fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
+    let r = try s.find_from(pat, from)
+    r.ok()
+}
+
+fn has_crlf(s: str) -> bool { s.contains("\r") || s.contains("\n") }
+
+fn is_ascii(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) >= 128 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// ---------- base64 / encoding ----------
+
+pub fn base64(data: Vec<u8>) -> str {
+    std.enc.base64_str(data, .Standard)
+}
+
+pub fn base64_text(s: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(s), .Standard)
+}
+
+// Base64 wrapped at 76 columns with CRLF, as MIME requires.
+pub fn base64_wrapped(data: Vec<u8>) -> str {
+    let enc = base64(data)
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= enc.len() { break }
+        let end = if i + 76 < enc.len() { i + 76 } else { enc.len() }
+        if i > 0 { out.push("\r\n") }
+        out.push(enc[i..end])
+        i = end
+    }
+    out
+}
+
+// RFC 2047 encoded-word for a header value; plain ASCII passes through.
+pub fn encode_header(s: str) -> str {
+    if is_ascii(s) && !s.contains("=?") { return s.clone() }
+    "=?UTF-8?B?${base64_text(s)}?="
+}
+
+// Normalize any newline style to CRLF.
+pub fn to_crlf(s: str) -> str {
+    let flat = s.replace("\r\n", "\n").replace("\r", "\n")
+    flat.replace("\n", "\r\n")
+}
+
+// SMTP DATA transparency: lines starting with '.' get an extra dot.
+pub fn dot_stuff(s: str) -> str {
+    let body = to_crlf(s)
+    let out = "".clone()
+    let at_start = true
+    let i: u64 = 0
+    loop {
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if at_start && b == 46 { out.push(".") }
+        out.push(body[i..i + 1])
+        at_start = b == 10
+        i = i + 1
+    }
+    out
+}
+
+// ---------- address validation ----------
+
+fn local_char_ok(b: u8) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    // ! # $ % & ' * + - / = ? ^ _ ` { | } ~ .
+    let specials = "!#$%&'*+-/=?^_`{|}~."
+    specials.contains(std.bytes.to_str([b]) ?? "?")
+}
+
+fn label_char_ok(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+}
+
+pub fn is_valid_address(email: str) -> bool {
+    let e = email.trim()
+    if e.is_empty() || e.len() > 254 || has_crlf(e) || e.contains(" ") { return false }
+    let at = find_opt(e, "@", 0)
+    if at is .None { return false }
+    let split = at ?? 0
+    if find_opt(e, "@", split + 1) is .Some(_) { return false }
+    let local = e[0..split].clone()
+    let domain = e[split + 1..e.len()].clone()
+    if local.is_empty() || local.len() > 64 { return false }
+    if local.starts_with(".") || local.ends_with(".") || local.contains("..") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= local.len() { break }
+        if !local_char_ok(local.byte(i)) { return false }
+        i = i + 1
+    }
+    if domain.is_empty() || domain.len() > 253 { return false }
+    if !domain.contains(".") { return false }
+    if domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") { return false }
+    for label in domain.split(".") {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let j: u64 = 0
+        loop {
+            if j >= label.len() { break }
+            if !label_char_ok(label.byte(j)) { return false }
+            j = j + 1
+        }
+    }
+    // Final label: at least two letters.
+    let labels = domain.split(".")
+    let tld = labels[labels.len() - 1]
+    if tld.len() < 2 { return false }
+    let k: u64 = 0
+    loop {
+        if k >= tld.len() { break }
+        let b = tld.byte(k)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+        k = k + 1
+    }
+    true
+}
+
+// Parse "Name <a@b.c>", "\"Name\" <a@b.c>" or a bare "a@b.c".
+pub fn parse_address(s: str) -> Result<Address, str> {
+    let t = s.trim()
+    if has_crlf(t) { return .Err("address contains a newline") }
+    let lt = find_opt(t, "<", 0)
+    if lt is .Some(open) {
+        if !t.ends_with(">") { return .Err("address is not closed with >: ${s}") }
+        let email = t[open + 1..t.len() - 1].trim()
+        let name = t[0..open].trim()
+        let name = if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+            name[1..name.len() - 1].clone()
+        } else { name }
+        if !is_valid_address(email) { return .Err("invalid email address: ${email}") }
+        return .Ok(Address { name, email })
+    }
+    if !is_valid_address(t) { return .Err("invalid email address: ${t}") }
+    .Ok(Address { name: "".clone(), email: t })
+}
+
+pub fn format_address(a: Address) -> str {
+    if a.name.is_empty() { return a.email.clone() }
+    if is_ascii(a.name) && !a.name.contains("\"") && !a.name.contains("<") {
+        return "\"${a.name}\" <${a.email}>"
+    }
+    "${encode_header(a.name)} <${a.email}>"
+}
+
+fn format_list(addrs: Vec<Address>) -> str {
+    let parts = Vec.new<str>()
+    for a in addrs { parts.push(format_address(a)) }
+    std.text.join(parts, ", ")
+}
+
+// ---------- date ----------
+
+fn pad2(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+// RFC 5322 date in UTC, e.g. "Thu, 01 Jan 1970 00:00:00 +0000".
+pub fn format_date(unix_secs: i64) -> str {
+    let days = unix_secs / 86400
+    let rem = unix_secs - days * 86400
+    let hh = rem / 3600
+    let mm = (rem - hh * 3600) / 60
+    let ss = rem - hh * 3600 - mm * 60
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if mo <= 2 { y + 1 } else { y }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let wd = ((days % 7) + 7) % 7
+    "${wdays[wd.to_u64()]}, ${pad2(d)} ${months[(mo - 1).to_u64()]} ${yr} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)} +0000"
+}
+
+// ---------- MIME builder ----------
+
+fn boundary_for(msg: Message, tag: str) -> str {
+    if !msg.boundary.is_empty() { return "${msg.boundary}-${tag}" }
+    let seed = "${msg.from.email}|${msg.subject}|${msg.text.len()}|${msg.html.len()}|${tag}"
+    let digest: Vec<u8> = []
+    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
+    "=_bloodstack_mail_${std.enc.hex_str(digest.slice(0, 12))}_${tag}"
+}
+
+fn text_part(content_type: str, body: str) -> str {
+    if is_ascii(body) {
+        "Content-Type: ${content_type}; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n${to_crlf(body)}"
+    } else {
+        "Content-Type: ${content_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64_wrapped(std.bytes.of_str(body))}"
+    }
+}
+
+fn body_part(msg: Message) -> str {
+    let has_text = !msg.text.is_empty()
+    let has_html = !msg.html.is_empty()
+    if has_text && has_html {
+        let b = boundary_for(msg, "alt")
+        let out = "Content-Type: multipart/alternative; boundary=\"${b}\"\r\n\r\n".clone()
+        out.push("--${b}\r\n${text_part("text/plain", msg.text)}\r\n")
+        out.push("--${b}\r\n${text_part("text/html", msg.html)}\r\n")
+        out.push("--${b}--")
+        return out
+    }
+    if has_html { return text_part("text/html", msg.html) }
+    text_part("text/plain", msg.text)
+}
+
+fn safe_filename(name: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if b == 34 || b == 13 || b == 10 || b == 47 || b == 92 {
+            out.push("_")
+        } else {
+            out.push(name[i..i + 1])
+        }
+        i = i + 1
+    }
+    if out.is_empty() { "attachment".clone() } else { out }
+}
+
+pub fn validate_message(msg: Message) -> Result<bool, str> {
+    if !is_valid_address(msg.from.email) {
+        return .Err("invalid From address: ${msg.from.email}")
+    }
+    if msg.to.is_empty() && msg.cc.is_empty() && msg.bcc.is_empty() {
+        return .Err("message has no recipients")
+    }
+    for a in msg.to { if !is_valid_address(a.email) { return .Err("invalid To address: ${a.email}") } }
+    for a in msg.cc { if !is_valid_address(a.email) { return .Err("invalid Cc address: ${a.email}") } }
+    for a in msg.bcc { if !is_valid_address(a.email) { return .Err("invalid Bcc address: ${a.email}") } }
+    if !msg.reply_to.email.is_empty() && !is_valid_address(msg.reply_to.email) {
+        return .Err("invalid Reply-To address: ${msg.reply_to.email}")
+    }
+    if has_crlf(msg.subject) { return .Err("subject contains a newline") }
+    if has_crlf(msg.from.name) { return .Err("From name contains a newline") }
+    for h in msg.headers {
+        if has_crlf(h.0) || has_crlf(h.1) || h.0.contains(":") || h.0.is_empty() {
+            return .Err("invalid custom header: ${h.0}")
+        }
+    }
+    for att in msg.attachments {
+        if has_crlf(att.filename) || has_crlf(att.content_type) {
+            return .Err("attachment header contains a newline")
+        }
+    }
+    .Ok(true)
+}
+
+// Full RFC 5322 message (headers + body), CRLF throughout.
+// Bcc recipients are envelope-only and never appear in headers.
+pub fn build_mime(msg: Message) -> Result<str, str> {
+    let checked = validate_message(msg)
+    if checked is .Err(m) { return .Err(m.clone()) }
+    let out = "".clone()
+    out.push("From: ${format_address(msg.from)}\r\n")
+    if !msg.to.is_empty() { out.push("To: ${format_list(msg.to)}\r\n") }
+    if !msg.cc.is_empty() { out.push("Cc: ${format_list(msg.cc)}\r\n") }
+    if !msg.reply_to.email.is_empty() {
+        out.push("Reply-To: ${format_address(msg.reply_to)}\r\n")
+    }
+    out.push("Subject: ${encode_header(msg.subject)}\r\n")
+    if !msg.date.is_empty() { out.push("Date: ${msg.date}\r\n") }
+    if !msg.message_id.is_empty() { out.push("Message-ID: ${msg.message_id}\r\n") }
+    for h in msg.headers { out.push("${h.0}: ${encode_header(h.1)}\r\n") }
+    out.push("MIME-Version: 1.0\r\n")
+
+    if msg.attachments.is_empty() {
+        out.push("${body_part(msg)}\r\n")
+        return .Ok(out)
+    }
+    let b = boundary_for(msg, "mixed")
+    out.push("Content-Type: multipart/mixed; boundary=\"${b}\"\r\n\r\n")
+    out.push("--${b}\r\n${body_part(msg)}\r\n")
+    for att in msg.attachments {
+        let fname = safe_filename(att.filename)
+        let ctype = if att.content_type.is_empty() { "application/octet-stream" } else { att.content_type }
+        out.push("--${b}\r\n")
+        out.push("Content-Type: ${ctype}; name=\"${fname}\"\r\n")
+        out.push("Content-Transfer-Encoding: base64\r\n")
+        out.push("Content-Disposition: attachment; filename=\"${fname}\"\r\n\r\n")
+        out.push("${base64_wrapped(att.data)}\r\n")
+    }
+    out.push("--${b}--\r\n")
+    .Ok(out)
+}
+
+pub fn recipients(msg: Message) -> Vec<Address> {
+    let all = Vec.new<Address>()
+    for a in msg.to { all.push(a.clone()) }
+    for a in msg.cc { all.push(a.clone()) }
+    for a in msg.bcc { all.push(a.clone()) }
+    all
+}
+
+// ---------- SMTP replies and commands (pure, mock-tested) ----------
+
+pub struct Reply {
+    code: u64 = 0,
+    lines: Vec<str> = [],
+    text: str = "",
+}
+
+// Parse one complete reply, single- or multi-line ("250-..." / "250 ...").
+pub fn parse_reply(raw: str) -> Result<Reply, str> {
+    let lines = Vec.new<str>()
+    for line in to_crlf(raw).split("\r\n") {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    if lines.is_empty() { return .Err("empty SMTP reply") }
+    let first = lines[0]
+    if first.len() < 3 { return .Err("short SMTP reply: ${first}") }
+    let code = try { std.num.parse_u64(first[0..3])? } catch { _ => return .Err("bad SMTP reply code: ${first}") }
+    let texts = Vec.new<str>()
+    for line in lines {
+        if line.len() > 4 { texts.push(line[4..line.len()].clone()) }
+        else if line.len() == 4 { texts.push("".clone()) }
+    }
+    .Ok(Reply { code, lines, text: std.text.join(texts, "\n") })
+}
+
+// True when the buffered text ends with a final reply line.
+pub fn reply_complete(buf: str) -> bool {
+    let lines = to_crlf(buf).split("\r\n")
+    let i = lines.len()
+    loop {
+        if i == 0 { return false }
+        i = i - 1
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        if line.len() < 3 { return false }
+        let c0 = line.byte(0)
+        if c0 < 48 || c0 > 57 { return false }
+        if line.len() == 3 { return true }
+        return line.byte(3) == 32
+    }
+}
+
+// EHLO extension names, upper-cased, e.g. ["STARTTLS", "AUTH LOGIN PLAIN"].
+pub fn capabilities(reply: Reply) -> Vec<str> {
+    let caps = Vec.new<str>()
+    let i: u64 = 0
+    for line in reply.lines {
+        if i > 0 && line.len() > 4 { caps.push(upper(line[4..line.len()].trim())) }
+        i = i + 1
+    }
+    caps
+}
+
+pub fn has_capability(caps: Vec<str>, name: str) -> bool {
+    let want = upper(name)
+    for c in caps {
+        if c == want || c.starts_with("${want} ") { return true }
+    }
+    false
+}
+
+pub fn auth_mechanisms(caps: Vec<str>) -> Vec<str> {
+    for c in caps {
+        if c.starts_with("AUTH ") {
+            return c[5..c.len()].clone().split(" ")
+        }
+    }
+    []
+}
+
+pub fn ehlo_cmd(helo: str) -> str { "EHLO ${helo}\r\n" }
+pub fn helo_cmd(helo: str) -> str { "HELO ${helo}\r\n" }
+pub fn starttls_cmd() -> str { "STARTTLS\r\n" }
+pub fn mail_from_cmd(email: str) -> str { "MAIL FROM:<${email}>\r\n" }
+pub fn rcpt_cmd(email: str) -> str { "RCPT TO:<${email}>\r\n" }
+pub fn data_cmd() -> str { "DATA\r\n" }
+pub fn quit_cmd() -> str { "QUIT\r\n" }
+
+pub fn auth_plain_cmd(username: str, password: str) -> str {
+    let raw = Vec.new<u8>()
+    raw.push(0)
+    for b in std.bytes.of_str(username) { raw.push(b) }
+    raw.push(0)
+    for b in std.bytes.of_str(password) { raw.push(b) }
+    "AUTH PLAIN ${base64(raw)}\r\n"
+}
+
+pub fn auth_login_cmd() -> str { "AUTH LOGIN\r\n" }
+pub fn auth_login_user(username: str) -> str { "${base64_text(username)}\r\n" }
+pub fn auth_login_pass(password: str) -> str { "${base64_text(password)}\r\n" }
+
+// Pick the AUTH mechanism for config.auth given advertised mechanisms.
+pub fn choose_auth(want: str, offered: Vec<str>) -> Result<str, str> {
+    let w = lower(want)
+    if w == "none" { return .Ok("none") }
+    if w == "plain" || w == "login" {
+        let mech = upper(w)
+        if offered.is_empty() || offered.contains(mech) { return .Ok(w) }
+        return .Err("server does not offer AUTH ${mech}")
+    }
+    if offered.contains("PLAIN") { return .Ok("plain") }
+    if offered.contains("LOGIN") { return .Ok("login") }
+    if offered.is_empty() { return .Ok("login") }
+    .Err("no supported AUTH mechanism offered")
+}
+
+fn expect(reply: Reply, code: u64, what: str) -> Result<bool, str> {
+    if reply.code == code { return .Ok(true) }
+    .Err("${what} failed: ${reply.code} ${reply.text}")
+}
+
+
+pub struct Mock {
+    replies: Vec<str> = [],
+    idx: u64 = 0,
+}
+
+fn mock_next(mut mock: Mock) -> Result<Reply, str> {
+    if mock.idx >= mock.replies.len() { return .Err("mock ran out of replies") }
+    let r = parse_reply(mock.replies[mock.idx])
+    mock.idx = mock.idx + 1
+    r
+}
+
+// Run the whole dialogue against scripted server replies (one complete
+// reply per step). Returns every client line sent, DATA payload last
+// but one. This is the protocol mock the tests drive; send() below
+// runs the same sequence over a real socket.
+pub fn run_mock(config: Config, msg: Message, replies: Vec<str>) -> Result<Vec<str>, str> {
+    let sent = Vec.new<str>()
+    let mock = Mock { replies: replies.clone(), idx: 0 }
+    let greeting = mock_next(mut mock)
+    if greeting is .Err(m) { return .Err(m.clone()) }
+    let g = match greeting { .Ok(v) => v, .Err(_) => Reply {} }
+    let ok = expect(g, 220, "greeting")
+    if ok is .Err(m) { return .Err(m.clone()) }
+
+    let tls_mode = lower(config.tls)
+    let secure = tls_mode == "implicit"
+    sent.push(ehlo_cmd(config.helo))
+    let ehlo = mock_next(mut mock)
+    if ehlo is .Err(m) { return .Err(m.clone()) }
+    let ehlo_r = match ehlo { .Ok(v) => v, .Err(_) => Reply {} }
+    let ok2 = expect(ehlo_r, 250, "EHLO")
+    if ok2 is .Err(m) { return .Err(m.clone()) }
+    let caps = capabilities(ehlo_r)
+
+    if tls_mode == "starttls" {
+        if !has_capability(caps, "STARTTLS") {
+            return .Err("server does not offer STARTTLS and tls=starttls requires it")
+        }
+        sent.push(starttls_cmd())
+        let st = mock_next(mut mock)
+        if st is .Err(m) { return .Err(m.clone()) }
+        let st_r = match st { .Ok(v) => v, .Err(_) => Reply {} }
+        let ok3 = expect(st_r, 220, "STARTTLS")
+        if ok3 is .Err(m) { return .Err(m.clone()) }
+        secure = true
+        sent.push(ehlo_cmd(config.helo))
+        let ehlo2 = mock_next(mut mock)
+        if ehlo2 is .Err(m) { return .Err(m.clone()) }
+        let ehlo2_r = match ehlo2 { .Ok(v) => v, .Err(_) => Reply {} }
+        let ok4 = expect(ehlo2_r, 250, "EHLO after STARTTLS")
+        if ok4 is .Err(m) { return .Err(m.clone()) }
+        caps = capabilities(ehlo2_r)
+    }
+
+    if !config.username.is_empty() && lower(config.auth) != "none" {
+        if !secure && tls_mode != "plain" {
+            return .Err("refusing to send credentials without TLS")
+        }
+        let mech = choose_auth(config.auth, auth_mechanisms(caps))
+        if mech is .Err(m) { return .Err(m.clone()) }
+        let m = match mech { .Ok(v) => v, .Err(_) => "".clone() }
+        if m == "plain" {
+            sent.push(auth_plain_cmd(config.username, config.password))
+            let r = mock_next(mut mock)
+            if r is .Err(e) { return .Err(e.clone()) }
+            let rr = match r { .Ok(v) => v, .Err(_) => Reply {} }
+            let ok5 = expect(rr, 235, "AUTH PLAIN")
+            if ok5 is .Err(e) { return .Err(e.clone()) }
+        } else if m == "login" {
+            sent.push(auth_login_cmd())
+            let r1 = mock_next(mut mock)
+            if r1 is .Err(e) { return .Err(e.clone()) }
+            let r1r = match r1 { .Ok(v) => v, .Err(_) => Reply {} }
+            let ok6 = expect(r1r, 334, "AUTH LOGIN")
+            if ok6 is .Err(e) { return .Err(e.clone()) }
+            sent.push(auth_login_user(config.username))
+            let r2 = mock_next(mut mock)
+            if r2 is .Err(e) { return .Err(e.clone()) }
+            let r2r = match r2 { .Ok(v) => v, .Err(_) => Reply {} }
+            let ok7 = expect(r2r, 334, "AUTH LOGIN username")
+            if ok7 is .Err(e) { return .Err(e.clone()) }
+            sent.push(auth_login_pass(config.password))
+            let r3 = mock_next(mut mock)
+            if r3 is .Err(e) { return .Err(e.clone()) }
+            let r3r = match r3 { .Ok(v) => v, .Err(_) => Reply {} }
+            let ok8 = expect(r3r, 235, "AUTH LOGIN password")
+            if ok8 is .Err(e) { return .Err(e.clone()) }
+        }
+    }
+
+    sent.push(mail_from_cmd(msg.from.email))
+    let mf = mock_next(mut mock)
+    if mf is .Err(m) { return .Err(m.clone()) }
+    let mf_r = match mf { .Ok(v) => v, .Err(_) => Reply {} }
+    let ok9 = expect(mf_r, 250, "MAIL FROM")
+    if ok9 is .Err(m) { return .Err(m.clone()) }
+
+    for rcpt in recipients(msg) {
+        sent.push(rcpt_cmd(rcpt.email))
+        let r = mock_next(mut mock)
+        if r is .Err(m) { return .Err(m.clone()) }
+        let rr = match r { .Ok(v) => v, .Err(_) => Reply {} }
+        if rr.code != 250 && rr.code != 251 {
+            return .Err("RCPT TO ${rcpt.email} failed: ${rr.code} ${rr.text}")
+        }
+    }
+
+    sent.push(data_cmd())
+    let dr = mock_next(mut mock)
+    if dr is .Err(m) { return .Err(m.clone()) }
+    let dr_r = match dr { .Ok(v) => v, .Err(_) => Reply {} }
+    let ok10 = expect(dr_r, 354, "DATA")
+    if ok10 is .Err(m) { return .Err(m.clone()) }
+
+    let mime = build_mime(msg)
+    if mime is .Err(m) { return .Err(m.clone()) }
+    let payload = match mime { .Ok(v) => v, .Err(_) => "".clone() }
+    sent.push("${dot_stuff(payload)}\r\n.\r\n")
+    let fin = mock_next(mut mock)
+    if fin is .Err(m) { return .Err(m.clone()) }
+    let fin_r = match fin { .Ok(v) => v, .Err(_) => Reply {} }
+    let ok11 = expect(fin_r, 250, "message body")
+    if ok11 is .Err(m) { return .Err(m.clone()) }
+
+    sent.push(quit_cmd())
+    .Ok(sent)
+}
+
+// ---------- real transport ----------
+
+pub linear enum Transport {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
+}
+
+pub linear struct Conn {
+    transport: Transport,
+    buffer: str = "",
+}
+
+fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let port16: u16 = port.to_u16()
+    if host == "localhost" {
+        return [std.sys.SocketAddr.localhost(port16), std.sys.SocketAddr.localhost_v6(port16)]
+    }
+    match try std.sys.SocketAddr.parse_ip(host, port16) {
+        .Ok(addr) => return [addr],
+        .Err(_) => (),
+    }
+    let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => return [] }
+    match try std.sys.SocketAddr.from_dns(addrs, port16) {
+        .Ok(resolved) => resolved,
+        .Err(_) => [],
+    }
+}
+
+fn seed32(seed: str) -> [u8; 32] {
+    let digest: Vec<u8> = []
+    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
+    [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
+        digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22], digest[23],
+        digest[24], digest[25], digest[26], digest[27], digest[28], digest[29], digest[30], digest[31],
+    ]
+}
+
+fn upgrade_tls(config: Config, move fd: std.os.Fd) -> Result<Transport, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+{
+    let roots: tls.TrustStore = if config.tls_root_pem.is_empty() {
+        match try tls.TrustStore.system() {
+            .Ok(store) => store,
+            .Err(_) => { std.os.close_quiet(move fd); return .Err("cannot load system TLS roots") },
+        }
+    } else {
+        let pem: Vec<u8> = match try std.sys.Fs.read(config.tls_root_pem) {
+            .Ok(bytes) => bytes,
+            .Err(_) => { std.os.close_quiet(move fd); return .Err("cannot read TLS root PEM file") },
+        }
+        match try tls.TrustStore.from_pem(pem) {
+            .Ok(store) => store,
+            .Err(_) => { std.os.close_quiet(move fd); return .Err("cannot parse TLS root PEM file") },
+        }
+    }
+    let name_text = if config.tls_server_name.is_empty() { config.host.clone() } else { config.tls_server_name.clone() }
+    let server_name = match try tls.ServerName.parse(name_text) {
+        .Ok(name) => name,
+        .Err(_) => { std.os.close_quiet(move fd); return .Err("invalid TLS server name") },
+    }
+    let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    if !nb { std.os.close_quiet(move fd); return .Err("cannot set socket nonblocking for TLS") }
+    let cfg = tls.ClientConfig { server_name, roots, alpn: [] }
+    let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd, seed32("mail:${config.host}:${now.ns}"), now) {
+        .Ok(h) => h,
+        .Err(e) => return .Err("cannot start TLS handshake: ${e}"),
+    }
+    let budget: u64 = 15000
+    loop (cur: tls.io.Handshake = hs, left: u64 = budget) {
+        match try cur.advance() {
+            .Err(e) => return .Err("TLS handshake failed: ${e}"),
+            .Ok(.Open { stream }) => return .Ok(.Tls(stream)),
+            .Ok(.Waiting { hs: waiting }) => {
+                if left == 0 { waiting.close(); return .Err("TLS handshake timed out") }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(waiting, left - 1)
+            }
+        }
+    }
+}
+
+fn conn_write(move conn: Conn, data: str) -> (Conn, bool)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let Conn { transport, buffer } = move conn
+    match move transport {
+        .Plain(fd) => {
+            let ok: bool = try { std.os.write_all(fd, std.bytes.of_str(data))?; true } catch { _ => false }
+            (Conn { transport: .Plain(fd), buffer }, ok)
+        }
+        .Tls(stream) => {
+            let bytes = std.bytes.of_str(data)
+            let budget: u64 = 30000
+            loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+                let (next, flow) = cur.write(bytes)
+                match flow {
+                    .Moved { .. } => return (Conn { transport: .Tls(next), buffer }, true),
+                    .Blocked => {
+                        if left == 0 { return (Conn { transport: .Tls(next), buffer }, false) }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(next, left - 1)
+                    }
+                    .Ended => return (Conn { transport: .Tls(next), buffer }, false),
+                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer }, false),
+                }
+            }
+        }
+    }
+}
+
+fn conn_read_more(move conn: Conn) -> (Conn, bool)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let Conn { transport, buffer } = move conn
+    match move transport {
+        .Plain(fd) => {
+            let chunk = std.bytes.Bytes.with_capacity(16384)
+            let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
+            if n == 0 { return (Conn { transport: .Plain(fd), buffer }, false) }
+            let text = std.bytes.to_str(chunk.into_vec()) ?? ""
+            buffer.push(text)
+            (Conn { transport: .Plain(fd), buffer }, true)
+        }
+        .Tls(stream) => {
+            let budget: u64 = 30000
+            loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+                let plain = std.bytes.Bytes.with_capacity(16384)
+                let (next, flow) = cur.read(mut plain)
+                match flow {
+                    .Moved { .. } => {
+                        let text = std.bytes.to_str(plain.into_vec()) ?? ""
+                        buffer.push(text)
+                        return (Conn { transport: .Tls(next), buffer }, true)
+                    }
+                    .Blocked => {
+                        if left == 0 { return (Conn { transport: .Tls(next), buffer }, false) }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(next, left - 1)
+                    }
+                    .Ended => return (Conn { transport: .Tls(next), buffer }, false),
+                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer }, false),
+                }
+            }
+        }
+    }
+}
+
+fn conn_reply(move conn: Conn) -> (Conn, Result<Reply, str>)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let cur = move conn
+    loop {
+        if reply_complete(cur.buffer) {
+            let raw = cur.buffer.clone()
+            cur.buffer = "".clone()
+            return (cur, parse_reply(raw))
+        }
+        let (next, ok) = conn_read_more(move cur)
+        cur = next
+        if !ok { return (cur, .Err("connection closed while reading SMTP reply")) }
+    }
+}
+
+fn conn_close(move conn: Conn) needs { std.os.Libc, std.sys.Net, tls.Tls } {
+    let Conn { transport, .. } = move conn
+    match move transport {
+        .Plain(fd) => std.os.close_quiet(move fd),
+        .Tls(stream) => stream.close(),
+    }
+}
+
+
+fn dial(addrs: Vec<std.sys.SocketAddr>, idx: u64) -> Option<std.os.Fd>
+    needs { std.os.Libc, std.sys.Net }
+{
+    if idx >= addrs.len() { return .None }
+    match try std.os.tcp_connect_addr(addrs[idx], .None) {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => dial(addrs, idx + 1),
+    }
+}
+
+// Send one message. Fills Date and Message-ID when left empty.
+// Returns the server's final 250 text on success.
+pub fn send(config: Config, msg: Message) -> Result<str, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+{
+    let checked = validate_message(msg)
+    if checked is .Err(m) { return .Err(m.clone()) }
+    let tls_mode = lower(config.tls)
+    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
+        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
+    }
+    if has_crlf(config.helo) || config.helo.contains(" ") || config.helo.is_empty() {
+        return .Err("invalid helo name: ${config.helo}")
+    }
+    let out_msg = msg.clone()
+    let now_ns = std.sys.Clock.wall().ns
+    if out_msg.date.is_empty() { out_msg.date = format_date(now_ns / 1000000000) }
+    if out_msg.message_id.is_empty() {
+        let digest: Vec<u8> = []
+        for b in std.hash.blake3(std.bytes.of_str("${config.host}:${now_ns}:${msg.from.email}:${msg.subject}")) {
+            digest.push(b)
+        }
+        out_msg.message_id = "<${std.enc.hex_str(digest.slice(0, 16))}@${config.helo}>"
+    }
+    let mime_r = build_mime(out_msg)
+    if mime_r is .Err(m) { return .Err(m.clone()) }
+    let mime = match mime_r { .Ok(v) => v, .Err(_) => "".clone() }
+
+    let addrs = resolve_addrs(config.host, config.port)
+    if addrs.is_empty() { return .Err("cannot resolve ${config.host}") }
+    let fd = match dial(addrs, 0) {
+        .Some(f) => f,
+        .None => return .Err("cannot connect to ${config.host}:${config.port}"),
+    }
+
+    let transport: Transport = if tls_mode == "implicit" {
+        match upgrade_tls(config, move fd) {
+            .Ok(t) => t,
+            .Err(m) => return .Err("implicit TLS failed for ${config.host}: ${m}"),
+        }
+    } else { .Plain(fd) }
+    let conn = Conn { transport, buffer: "".clone() }
+    let secure = tls_mode == "implicit"
+
+    // greeting
+    let (c1, greeting) = conn_reply(move conn)
+    conn = c1
+    if greeting is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+    let g = match greeting { .Ok(v) => v, .Err(_) => Reply {} }
+    if g.code != 220 { conn_close(move conn); return .Err("greeting failed: ${g.code} ${g.text}") }
+
+    // EHLO (HELO fallback)
+    let (c2, wrote) = conn_write(move conn, ehlo_cmd(config.helo))
+    conn = c2
+    if !wrote { conn_close(move conn); return .Err("write failed during EHLO") }
+    let (c3, ehlo_r) = conn_reply(move conn)
+    conn = c3
+    if ehlo_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+    let ehlo = match ehlo_r { .Ok(v) => v, .Err(_) => Reply {} }
+    let caps = Vec.new<str>()
+    if ehlo.code == 250 {
+        caps = capabilities(ehlo)
+    } else {
+        let (c4, wrote2) = conn_write(move conn, helo_cmd(config.helo))
+        conn = c4
+        if !wrote2 { conn_close(move conn); return .Err("write failed during HELO") }
+        let (c5, helo_r) = conn_reply(move conn)
+        conn = c5
+        if helo_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+        let helo = match helo_r { .Ok(v) => v, .Err(_) => Reply {} }
+        if helo.code != 250 { conn_close(move conn); return .Err("HELO failed: ${helo.code} ${helo.text}") }
+    }
+
+    // STARTTLS upgrade, then EHLO again
+    if tls_mode == "starttls" {
+        if !has_capability(caps, "STARTTLS") {
+            conn_close(move conn)
+            return .Err("server does not offer STARTTLS and tls=starttls requires it")
+        }
+        let (c6, wrote3) = conn_write(move conn, starttls_cmd())
+        conn = c6
+        if !wrote3 { conn_close(move conn); return .Err("write failed during STARTTLS") }
+        let (c7, st_r) = conn_reply(move conn)
+        conn = c7
+        if st_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+        let st = match st_r { .Ok(v) => v, .Err(_) => Reply {} }
+        if st.code != 220 { conn_close(move conn); return .Err("STARTTLS failed: ${st.code} ${st.text}") }
+        let Conn { transport: plain_t, .. } = move conn
+        let plain_fd = match move plain_t {
+            .Plain(f) => f,
+            .Tls(stream) => { stream.close(); return .Err("already on TLS before STARTTLS") },
+        }
+        let new_t = match upgrade_tls(config, move plain_fd) {
+            .Ok(t) => t,
+            .Err(m) => return .Err("STARTTLS failed for ${config.host}: ${m}"),
+        }
+        conn = Conn { transport: new_t, buffer: "".clone() }
+        secure = true
+        let (c8, wrote4) = conn_write(move conn, ehlo_cmd(config.helo))
+        conn = c8
+        if !wrote4 { conn_close(move conn); return .Err("write failed during EHLO after STARTTLS") }
+        let (c9, ehlo2_r) = conn_reply(move conn)
+        conn = c9
+        if ehlo2_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+        let ehlo2 = match ehlo2_r { .Ok(v) => v, .Err(_) => Reply {} }
+        if ehlo2.code != 250 { conn_close(move conn); return .Err("EHLO after STARTTLS failed: ${ehlo2.code} ${ehlo2.text}") }
+        caps = capabilities(ehlo2)
+    }
+
+    // AUTH
+    if !config.username.is_empty() && lower(config.auth) != "none" {
+        if !secure && tls_mode != "plain" {
+            conn_close(move conn)
+            return .Err("refusing to send credentials without TLS")
+        }
+        let mech_r = choose_auth(config.auth, auth_mechanisms(caps))
+        if mech_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+        let mech = match mech_r { .Ok(v) => v, .Err(_) => "".clone() }
+        if mech == "plain" {
+            let (ca, w) = conn_write(move conn, auth_plain_cmd(config.username, config.password))
+            conn = ca
+            if !w { conn_close(move conn); return .Err("write failed during AUTH PLAIN") }
+            let (cb, r) = conn_reply(move conn)
+            conn = cb
+            if r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+            let rr = match r { .Ok(v) => v, .Err(_) => Reply {} }
+            if rr.code != 235 { conn_close(move conn); return .Err("AUTH PLAIN failed: ${rr.code} ${rr.text}") }
+        } else if mech == "login" {
+            let (ca, w) = conn_write(move conn, auth_login_cmd())
+            conn = ca
+            if !w { conn_close(move conn); return .Err("write failed during AUTH LOGIN") }
+            let (cb, r1) = conn_reply(move conn)
+            conn = cb
+            if r1 is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+            let r1r = match r1 { .Ok(v) => v, .Err(_) => Reply {} }
+            if r1r.code != 334 { conn_close(move conn); return .Err("AUTH LOGIN failed: ${r1r.code} ${r1r.text}") }
+            let (cc, w2) = conn_write(move conn, auth_login_user(config.username))
+            conn = cc
+            if !w2 { conn_close(move conn); return .Err("write failed during AUTH LOGIN username") }
+            let (cd, r2) = conn_reply(move conn)
+            conn = cd
+            if r2 is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+            let r2r = match r2 { .Ok(v) => v, .Err(_) => Reply {} }
+            if r2r.code != 334 { conn_close(move conn); return .Err("AUTH LOGIN username failed: ${r2r.code} ${r2r.text}") }
+            let (ce, w3) = conn_write(move conn, auth_login_pass(config.password))
+            conn = ce
+            if !w3 { conn_close(move conn); return .Err("write failed during AUTH LOGIN password") }
+            let (cf, r3) = conn_reply(move conn)
+            conn = cf
+            if r3 is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+            let r3r = match r3 { .Ok(v) => v, .Err(_) => Reply {} }
+            if r3r.code != 235 { conn_close(move conn); return .Err("AUTH LOGIN password failed: ${r3r.code} ${r3r.text}") }
+        }
+    }
+
+    // envelope
+    let (cg, w4) = conn_write(move conn, mail_from_cmd(msg.from.email))
+    conn = cg
+    if !w4 { conn_close(move conn); return .Err("write failed during MAIL FROM") }
+    let (ch, mf_r) = conn_reply(move conn)
+    conn = ch
+    if mf_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+    let mf = match mf_r { .Ok(v) => v, .Err(_) => Reply {} }
+    if mf.code != 250 { conn_close(move conn); return .Err("MAIL FROM failed: ${mf.code} ${mf.text}") }
+
+    for rcpt in recipients(msg) {
+        let (ci, w5) = conn_write(move conn, rcpt_cmd(rcpt.email))
+        conn = ci
+        if !w5 { conn_close(move conn); return .Err("write failed during RCPT TO") }
+        let (cj, r) = conn_reply(move conn)
+        conn = cj
+        if r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+        let rr = match r { .Ok(v) => v, .Err(_) => Reply {} }
+        if rr.code != 250 && rr.code != 251 {
+            conn_close(move conn)
+            return .Err("RCPT TO ${rcpt.email} failed: ${rr.code} ${rr.text}")
+        }
+    }
+
+    let (ck, w6) = conn_write(move conn, data_cmd())
+    conn = ck
+    if !w6 { conn_close(move conn); return .Err("write failed during DATA") }
+    let (cl, dr_r) = conn_reply(move conn)
+    conn = cl
+    if dr_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+    let dr = match dr_r { .Ok(v) => v, .Err(_) => Reply {} }
+    if dr.code != 354 { conn_close(move conn); return .Err("DATA failed: ${dr.code} ${dr.text}") }
+
+    let (cm, w7) = conn_write(move conn, "${dot_stuff(mime)}\r\n.\r\n")
+    conn = cm
+    if !w7 { conn_close(move conn); return .Err("write failed sending message body") }
+    let (cn, fin_r) = conn_reply(move conn)
+    conn = cn
+    if fin_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
+    let fin = match fin_r { .Ok(v) => v, .Err(_) => Reply {} }
+    if fin.code != 250 { conn_close(move conn); return .Err("message body failed: ${fin.code} ${fin.text}") }
+
+    let (co, _) = conn_write(move conn, quit_cmd())
+    conn_close(move co)
+    .Ok(fin.text.clone())
+}
