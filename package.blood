@@ -1,6 +1,8 @@
+/// SMTP client and MIME builder in pure Blood with STARTTLS, implicit TLS, and attachments.
 Package {
     name: "bloodstack_mail"
     version: "0.1.0"
+    toolchain: "0.0.28"
     entry: "bloodstack_mail.main"
     ffi: Ffi {}
     caps: [.Clock, .Fs, .Net, .Random, .Stdio]

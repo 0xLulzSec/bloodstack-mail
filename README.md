@@ -7,7 +7,7 @@ PLAIN or LOGIN. No dependencies beyond Blood's own TLS packages.
 ## Install
 
 ```bash
-blood pkg add bloodstack_mail
+blood pkg add github:0xLulzSec/bloodstack-mail@v0.1.0 --name bloodstack_mail
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
