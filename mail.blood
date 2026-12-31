@@ -153,7 +153,13 @@ fn has_bidi_or_invisible(s: str) -> bool {
         || s.contains("\u{2066}") || s.contains("\u{2067}") || s.contains("\u{2068}")
         || s.contains("\u{2069}") || s.contains("\u{200b}") || s.contains("\u{200c}")
         || s.contains("\u{200d}") || s.contains("\u{200e}") || s.contains("\u{200f}")
-        || s.contains("\u{feff}")
+        || s.contains("\u{feff}") || s.contains("\u{2060}")
+        || s.contains("\u{061c}") || s.contains("\u{00ad}")
+        || s.contains("\u{0085}") || s.contains("\u{2028}")
+        || s.contains("\u{2029}") || s.contains("\u{180e}")
+        || s.contains("\u{206a}") || s.contains("\u{206b}")
+        || s.contains("\u{206c}") || s.contains("\u{206d}")
+        || s.contains("\u{206e}") || s.contains("\u{206f}")
 }
 
 // Strip control / bidi characters from text that came from the
@@ -201,7 +207,38 @@ pub fn sanitize_wire_text(s: str) -> str {
 // shorter than 4 bytes are skipped: redacting them would mangle
 // ordinary text, and they carry no entropy worth protecting.
 pub fn redact_secrets(text: str, secrets: Vec<str>) -> str {
-    let ordered = secrets.clone()
+    // A server echoing the credential may re-encode it: base64
+    // without padding, base64url, or percent-encoded. Redact
+    // those forms too, not only the exact bytes we sent.
+    let expanded = Vec.new<str>()
+    for secret in secrets {
+        expanded.push(secret.clone())
+        let unpadded = secret.clone()
+        loop {
+            if !unpadded.ends_with("=") { break }
+            unpadded = unpadded[0..unpadded.len() - 1].clone()
+        }
+        if unpadded != secret { expanded.push(unpadded.clone()) }
+        let urlsafe = unpadded.replace("+", "-").replace("/", "_")
+        if urlsafe != secret && urlsafe != unpadded { expanded.push(urlsafe) }
+        let pct = "".clone()
+        let hex = "0123456789ABCDEF"
+        let pi: u64 = 0
+        loop {
+            if pi >= secret.len() { break }
+            let b = secret.byte(pi)
+            let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
+            if unreserved {
+                pct.push(secret[pi..pi + 1])
+            } else {
+                pct.push("%${hex[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${hex[(b % 16).to_u64()..(b % 16).to_u64() + 1]}")
+            }
+            pi = pi + 1
+        }
+        if pct != secret { expanded.push(pct) }
+    }
+    let ordered = expanded
     // Longest first, so a blob containing a shorter secret is
     // removed whole rather than in pieces.
     let i: u64 = 0
@@ -1043,6 +1080,18 @@ pub fn dot_stuff(s: str) -> str {
     buf.to_str() ?? ""
 }
 
+// Full SMTP DATA payload: dot-stuffed message plus the
+// <CRLF>.<CRLF> terminator. The terminator's leading CRLF is
+// the message's own final line ending, so a message already
+// ending in CRLF gets only ".\r\n" -- appending "\r\n.\r\n"
+// unconditionally added a spurious blank line to every mail
+// (and changed the DKIM-signed body in transit).
+pub fn smtp_data_payload(s: str) -> str {
+    let stuffed = dot_stuff(s)
+    if stuffed.ends_with("\r\n") { return "${stuffed}.\r\n" }
+    "${stuffed}\r\n.\r\n"
+}
+
 // ---------- address validation ----------
 
 fn local_char_ok(b: u8) -> bool {
@@ -1476,6 +1525,12 @@ fn is_reserved_header(name: str) -> bool {
         || n == "dkim-signature" || n == "return-path" || n == "errors-to"
         || n == "received" || n == "authentication-results"
         || n == "received-spf" || n == "dmarc-filter"
+        || n == "delivered-to" || n == "x-original-to"
+        || n == "envelope-to" || n == "envelope-from"
+        || n == "apparently-to" || n == "x-forwarded-to"
+        || n == "x-forwarded-for" || n == "original-recipient"
+        || n == "final-recipient" || n == "x-envelope-to"
+        || n == "x-envelope-from" || n == "x-delivered-to"
 }
 
 // Every field that lands in a header line or an envelope command
@@ -1572,7 +1627,16 @@ pub fn validate_message(msg: Message) -> Result<bool, str> {
             return .Err("validation: custom header ${h.0} value contains a control, tab or bidi character, or is too long")
         }
     }
+    let seen_cids = Vec.new<str>()
     for att in msg.attachments {
+        if !att.content_id.is_empty() {
+            // Two parts with one Content-ID: which image a cid:
+            // reference renders is parser-dependent.
+            if seen_cids.contains(lower(att.content_id)) {
+                return .Err("validation: duplicate attachment Content-ID: ${att.content_id}")
+            }
+            seen_cids.push(lower(att.content_id))
+        }
         if has_ctl(att.filename) || att.filename.contains("\t")
             || has_bidi_or_invisible(att.filename) || att.filename.len() > 255 {
             return .Err("validation: attachment filename contains a control, tab or bidi character, or is too long")
@@ -2466,6 +2530,10 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
         if !secure && tls_mode != "plain" {
             return .Err("tls: refusing to send credentials without TLS")
         }
+        if !secure && tls_mode == "plain" && !config.allow_insecure_plain
+            && !is_loopback_host(config.host) {
+            return .Err("config: refusing to send credentials over plain (unencrypted) connection to non-loopback host ${config.host}")
+        }
         let mech = choose_auth_token_fallback(config.auth, auth_mechanisms(caps), !config.oauth_token.is_empty(), config.allow_password_fallback)
         if mech is .Err(m) { return .Err(m.clone()) }
         let m = match mech { .Ok(v) => v, .Err(_) => "".clone() }
@@ -2596,7 +2664,7 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
         let ok10 = expect(dr_r, 354, "DATA")
         if ok10 is .Err(m) { return .Err(m.clone()) }
 
-        sent.push("${dot_stuff(payload)}\r\n.\r\n")
+        sent.push(smtp_data_payload(payload))
         let fin = mock_next(mut mock)
         if fin is .Err(m) { return .Err(m.clone()) }
         let fin_r = match fin { .Ok(v) => v, .Err(_) => Reply {} }
@@ -2627,7 +2695,10 @@ pub linear struct Conn {
 
 fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
     let port16: u16 = port.to_u16()
-    if host == "localhost" {
+    if lower(host) == "localhost" {
+        // is_loopback_host is case-insensitive, so resolution
+        // must be too: "LOCALHOST" over plain must not fall
+        // through to DNS search domains.
         return [std.sys.SocketAddr.localhost(port16), std.sys.SocketAddr.localhost_v6(port16)]
     }
     match try std.sys.SocketAddr.parse_ip(host, port16) {
@@ -3316,6 +3387,10 @@ fn smtp_auth(move conn: Conn, config: Config, caps: Vec<str>, secure: bool, tls_
     if !secure && tls_mode != "plain" {
         return (conn, .Err("tls: refusing to send credentials without TLS"))
     }
+    if !secure && tls_mode == "plain" && !config.allow_insecure_plain
+        && !is_loopback_host(config.host) {
+        return (conn, .Err("config: refusing to send credentials over plain (unencrypted) connection to non-loopback host ${config.host}"))
+    }
     let mech = match choose_auth_token_fallback(config.auth, auth_mechanisms(caps), !config.oauth_token.is_empty(), config.allow_password_fallback) {
         .Ok(v) => v,
         .Err(m) => return (conn, .Err(m.clone())),
@@ -3606,7 +3681,7 @@ fn smtp_send_inner(move session: Smtp, msg: Message) -> (Smtp, Result<str, str>)
     if dr.code != 354 {
         return smtp_fail(Smtp { conn: c4, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, "protocol: DATA failed: ${dr.code} ${sanitize_wire_text(dr.text)}")
     }
-    let (c5, fin_r) = smtp_command(move c4, "${dot_stuff(mime)}\r\n.\r\n", "message body")
+    let (c5, fin_r) = smtp_command(move c4, smtp_data_payload(mime), "message body")
     let fin = match fin_r {
         .Ok(v) => v,
         .Err(m) => return (Smtp { conn: c5, config: cfg, capabilities: caps, secure: sec, used: true, alive: false, redact: redact.clone() }, .Err(m.clone())),

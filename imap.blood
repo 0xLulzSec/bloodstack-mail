@@ -142,19 +142,20 @@ pub fn imap_tag(n: u64) -> str {
 // command. Session paths validate and reject such input first;
 // this keeps the pure builder safe on its own.
 pub fn imap_quote(s: str) -> str {
-    let out = "\"".clone()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b >= 32 && b != 127 {
-            if b == 34 || b == 92 { out.push("\\") }
-            out.push(s[i..i + 1])
+            if b == 34 || b == 92 { out.push_byte(92) }
+            out.push_byte(b)
         }
         i = i + 1
     }
-    out.push("\"")
-    out
+    out.push_byte(34)
+    out.to_str() ?? ""
 }
 
 // Tag for a command builder: atom-safe bytes only, so a tag
@@ -300,6 +301,25 @@ pub fn imap_valid_criteria(s: str) -> bool {
             else if b == 34 { in_quote = false }
         } else if b == 34 {
             in_quote = true
+        } else if b == 123 {
+            // A literal marker {n}/{n+} outside quotes makes the
+            // server wait for literal bytes this client never
+            // sends: the next command would be eaten as literal
+            // data (session desync). Quote the value instead.
+            let j = i + 1
+            let digits: u64 = 0
+            loop {
+                if j >= s.len() { break }
+                let d = s.byte(j)
+                if d < 48 || d > 57 { break }
+                digits = digits + 1
+                j = j + 1
+            }
+            if digits > 0 && j < s.len()
+                && (s.byte(j) == 125
+                    || (s.byte(j) == 43 && j + 1 < s.len() && s.byte(j + 1) == 125)) {
+                return false
+            }
         } else if b == 40 {
             depth = depth + 1
             if depth > 32 { return false }
@@ -681,21 +701,21 @@ pub fn imap_has_capability(caps: Vec<str>, name: str) -> bool {
 // opening quote). Returns the unescaped value and the position
 // just past the closing quote.
 fn read_quoted(s: str, pos: u64) -> (str, u64) {
-    let out = "".clone()
+    let out = std.bytes.Bytes.new()
     let i = pos + 1
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b == 92 && i + 1 < s.len() {
-            out.push(s[i + 1..i + 2])
+            out.push_byte(s.byte(i + 1))
             i = i + 2
             continue
         }
-        if b == 34 { return (out, i + 1) }
-        out.push(s[i..i + 1])
+        if b == 34 { return (out.to_str() ?? "", i + 1) }
+        out.push_byte(b)
         i = i + 1
     }
-    (out, i)
+    (out.to_str() ?? "", i)
 }
 
 fn skip_spaces(s: str, pos: u64) -> u64 {
@@ -1579,30 +1599,30 @@ pub fn imap_mutf7_encode(name: str) -> str {
 // Decode a modified UTF-7 mailbox name from the wire. Malformed
 // shifted sequences are left as written.
 pub fn imap_mutf7_decode(name: str) -> str {
-    let out = "".clone()
+    let out = std.bytes.Bytes.new()
     let pos: u64 = 0
     loop {
         if pos >= name.len() { break }
         if name.byte(pos) != 38 {
-            out.push(name[pos..pos + 1])
+            out.push_byte(name.byte(pos))
             pos = pos + 1
             continue
         }
         let dash = find_opt(name, "-", pos + 1)
         if dash is .None {
-            out.push(name[pos..name.len()])
+            push_str_bytes(mut out, name[pos..name.len()])
             break
         }
         let end = dash ?? 0
         if end == pos + 1 {
-            out.push("&")
+            out.push_byte(38)
             pos = end + 1
             continue
         }
         let encoded = name[pos + 1..end].clone().replace(",", "/")
         let decoded_r = base64_decode(encoded)
         if decoded_r is .Err(_) {
-            out.push(name[pos..end + 1])
+            push_str_bytes(mut out, name[pos..end + 1])
             pos = end + 1
             continue
         }
@@ -1623,10 +1643,10 @@ pub fn imap_mutf7_decode(name: str) -> str {
             }
             utf8_encode_cp(mut buf, unit)
         }
-        out.push(buf.to_str() ?? "")
+        push_str_bytes(mut out, buf.to_str() ?? "")
         pos = end + 1
     }
-    out
+    out.to_str() ?? ""
 }
 
 // ---------- ENVELOPE / BODYSTRUCTURE parsing ----------
@@ -2012,7 +2032,10 @@ fn valid_flag(flag: str) -> bool {
     loop {
         if i >= flag.len() { break }
         let b = flag.byte(i)
-        if b == 32 || b == 40 || b == 41 || b == 37 || b == 42 || b == 34 {
+        if b == 32 || b == 40 || b == 41 || b == 37 || b == 42 || b == 34
+            || b == 123 || b == 93 {
+            // Atom specials per RFC 3501: { and ] included, so a
+            // flag cannot carry a literal marker or list closer.
             return false
         }
         i = i + 1

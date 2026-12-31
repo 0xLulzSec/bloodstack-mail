@@ -20,6 +20,23 @@ No release tag exists yet for this package (local development version 0.2.0), so
 Dep { name: "bloodstack_mail", source: .Path { path: "../bloodstack-mail" }, caps: [.Fs, .Net, .Random], allow_ffi: true }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-mail` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-mail"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-mail/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 Your root program provides the runtime layers once:
 
 ```blood
@@ -179,7 +196,16 @@ left empty on the send path, the boundary and Message-ID are random).
   a server echoing the password, OAuth2 token, or SASL blob
   back in a failure reply does not leak it into caller logs.
   Bearer tokens containing a space and trivial CRAM-MD5
-  challenges (< 8 bytes) are refused.
+  challenges (< 8 bytes) are refused. SEARCH criteria carrying
+  an unquoted IMAP literal marker (`{n}`/`{n+}`) are refused
+  before they can desync the session, flag atoms may not carry
+  `{`/`]`, Unicode line/bidi separators (U+2028/U+2029/U+061C
+  and kin) are rejected in header fields like CR/LF, custom
+  headers may not forge delivery/trace headers (Delivered-To,
+  X-Original-To, Envelope-To, ...), duplicate Content-IDs are
+  refused, credential redaction also covers unpadded/base64url/
+  percent-encoded echoes, and `LOCALHOST` resolves as loopback
+  exactly as the plain-credential check reads it.
 
 Build the wire format without sending:
 
@@ -462,7 +488,7 @@ pair.
 
 ```bash
 blood check
-blood test    # 104 tests, including deterministic SMTP/IMAP parser
+blood test    # 106 tests, including deterministic SMTP/IMAP parser
               # fuzz and reply/message budget caps (fuzz_tests.blood);
               # the live tests are env-gated, see tests.blood
 cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues

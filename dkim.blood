@@ -29,6 +29,19 @@ pub struct DkimConfig {
     oversign_from: bool = true,
 }
 
+// Append a whole string to a byte buffer. Byte-at-a-time loops
+// over user text must accumulate in Bytes and push_byte each
+// byte: slicing s[i..i+1] splits a multi-byte UTF-8 scalar and
+// panics / corrupts the value.
+fn push_str_bytes(mut buf: std.bytes.Bytes, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        buf.push_byte(s.byte(i))
+        i = i + 1
+    }
+}
+
 // ---------- MD5 (RFC 1321) and HMAC-MD5 ----------
 
 fn md5_k(i: u64) -> u64 {
@@ -705,6 +718,19 @@ pub fn rsa_verify_sha256(public_key: str, data: Vec<u8>, signature: Vec<u8>) -> 
         .Err(m) => return .Err(m.clone()),
     }
     if signature.len() != key.n.len() { return .Ok(false) }
+    // RFC 8017: the signature representative must be < modulus.
+    // sig and sig+n would otherwise both verify (malleability):
+    // modexp reduces mod n, so reject sig >= n up front. Equal
+    // length big-endian, so lexicographic compare decides.
+    let cmp: i64 = 0
+    let ci: u64 = 0
+    loop {
+        if ci >= signature.len() || cmp != 0 { break }
+        if signature[ci] > key.n[ci] { cmp = 1 }
+        else if signature[ci] < key.n[ci] { cmp = -1 }
+        ci = ci + 1
+    }
+    if cmp >= 0 { return .Ok(false) }
     let recovered = match rsa_modexp(signature, key.e, key.n) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -769,7 +795,7 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
     // empty lines; an empty body canonicalizes to empty.
     let kept = Vec.new<str>()
     for line in flat.split("\r\n") {
-        let squeezed = "".clone()
+        let squeezed = std.bytes.Bytes.new()
         let pending_space = false
         let i: u64 = 0
         loop {
@@ -778,13 +804,13 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
             if b == 32 || b == 9 {
                 pending_space = true
             } else {
-                if pending_space { squeezed.push(" ") }
+                if pending_space { squeezed.push_byte(32) }
                 pending_space = false
-                squeezed.push(line[i..i + 1])
+                squeezed.push_byte(b)
             }
             i = i + 1
         }
-        kept.push(squeezed)
+        kept.push(squeezed.to_str() ?? "")
     }
     let end = kept.len()
     loop {
@@ -813,7 +839,7 @@ pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
     let at = colon ?? 0
     let name = lower(raw[0..at].trim())
     let value = raw[at + 1..raw.len()].clone()
-    let squeezed = "".clone()
+    let squeezed = std.bytes.Bytes.new()
     let pending_space = false
     let i: u64 = 0
     loop {
@@ -822,13 +848,13 @@ pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
         if b == 32 || b == 9 || b == 13 || b == 10 {
             pending_space = true
         } else {
-            if pending_space && !squeezed.is_empty() { squeezed.push(" ") }
+            if pending_space && squeezed.len() > 0 { squeezed.push_byte(32) }
             pending_space = false
-            squeezed.push(value[i..i + 1])
+            squeezed.push_byte(b)
         }
         i = i + 1
     }
-    "${name}:${squeezed}"
+    "${name}:${squeezed.to_str() ?? ""}"
 }
 
 struct RawHeader {
@@ -950,7 +976,12 @@ fn dkim_header_blob(headers: Vec<RawHeader>, names: Vec<str>, sig_header: str, m
             }
         }
         if found.is_empty() {
-            blob.push("${want}:\r\n")
+            // RFC 6376 5.4: a header named in h= but absent
+            // (the oversigned extra instance) contributes the
+            // empty string to the hash input -- NOT "name:\r\n".
+            // Hashing a synthetic empty header made signatures
+            // fail at conforming verifiers (Gmail/OpenDKIM)
+            // while still verifying against ourselves.
         } else {
             blob.push(dkim_canonicalize_header(found, mode))
             blob.push("\r\n")

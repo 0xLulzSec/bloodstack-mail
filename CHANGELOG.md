@@ -5,6 +5,15 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Audit fixes: DKIM oversigned/absent headers now hash as the
+  empty string (RFC 6376 5.4) instead of a synthetic `name:`
+  header, so signatures verify at conforming verifiers; RSA
+  verification rejects signature representatives `>= modulus`;
+  SMTP DATA no longer adds a blank line before the terminator
+  (`smtp_data_payload`); multi-byte UTF-8 no longer panics in
+  DKIM relaxed canonicalization, `imap_quote`, quoted-string
+  parsing or modified-UTF-7 decode.
+
 - Library shape for registry listing: removed `entry` from the
   library manifest, declared the smallest true `caps` set (`[.Fs, .Net, .Random]`, covering
   the `tls` dependency grants),
@@ -12,6 +21,23 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   the toolchain in `workspace.blood`.
 
 ### Added
+
+- Differential-review hardening r4: IMAP SEARCH criteria with an
+  unquoted literal marker (`{n}`/`{n+}`) refused (session-desync /
+  next-command-as-literal); flag atoms reject `{`/`]`; Unicode
+  line/bidi separators (U+2028/U+2029/U+061C/U+2060/U+00AD/
+  U+0085/U+180E/U+206A-206F) rejected in header-bound fields;
+  custom headers may not forge Delivered-To/X-Original-To/
+  Envelope-*/Apparently-To/Original-/Final-Recipient; duplicate
+  attachment Content-ID refused; `redact_secrets` also redacts
+  unpadded-base64, base64url and percent-encoded credential
+  echoes; `LOCALHOST` resolves via the loopback special case
+  (matching the case-insensitive plain-credential check) and the
+  SMTP auth path re-checks the plain/loopback gate itself.
+  One named negative test (`negative diff r4 ...`), 105 tests.
+  Breaking: raw SEARCH criteria using literal strings must quote
+  the value; messages with duplicate Content-IDs or the newly
+  reserved custom headers are refused.
 
 - Differential-review hardening r3: post-AUTH `smtp_send` /
   `smtp_noop` / `smtp_rset` / `smtp_quit` redact server-echoed
