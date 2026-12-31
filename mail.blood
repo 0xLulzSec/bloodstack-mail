@@ -315,9 +315,9 @@ pub fn redact_secrets(text: str, secrets: Vec<str>) -> str {
             let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
                 || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
             if unreserved {
-                pct.push(secret[pi..pi + 1])
+                pct.push(ascii_byte_str(b))
             } else {
-                pct.push("%${hex[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${hex[(b % 16).to_u64()..(b % 16).to_u64() + 1]}")
+                pct.push("%${ascii_byte_str(hex.byte((b / 16).to_u64()))}${ascii_byte_str(hex.byte((b % 16).to_u64()))}")
             }
             pi = pi + 1
         }
@@ -822,6 +822,24 @@ fn is_ascii(s: str) -> bool {
     true
 }
 
+// Bytes built byte-by-byte from a valid str (dropping or
+// replacing only ASCII bytes) are always valid UTF-8, so this
+// conversion cannot fail in practice. If it ever did, the
+// result must be a visible U+FFFD that fails downstream
+// validation -- never a silent empty string that a scanner,
+// canonicalizer or redactor could wave through (ERR-003).
+fn utf8_or_replacement(buf: std.bytes.Bytes) -> str {
+    try { buf.to_str()? } catch { _ => "\u{fffd}".clone() }
+}
+
+// One ASCII byte as a string, without slicing a str at a byte
+// offset (ERR-003: single-byte slices split UTF-8 scalars).
+fn ascii_byte_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(b)
+    utf8_or_replacement(buf)
+}
+
 fn lower(s: str) -> str {
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -831,7 +849,7 @@ fn lower(s: str) -> str {
         if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    utf8_or_replacement(buf)
 }
 
 fn upper(s: str) -> str {
@@ -843,7 +861,7 @@ fn upper(s: str) -> str {
         if b >= 97 && b <= 122 { buf.push_byte(b - 32) } else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? s.clone()
+    utf8_or_replacement(buf)
 }
 
 // ---------- base64 / encoding ----------
@@ -1015,7 +1033,7 @@ fn latin1_to_utf8(data: Vec<u8>) -> str {
             buf.push_byte(128 + b % 64)
         }
     }
-    buf.to_str() ?? ""
+    utf8_or_replacement(buf)
 }
 
 // Decode RFC 2047 encoded-words ("=?UTF-8?B?...?=" / "?Q?...?=")
@@ -1179,7 +1197,7 @@ pub fn dot_stuff(s: str) -> str {
         at_start = b == 10
         i = i + 1
     }
-    buf.to_str() ?? ""
+    utf8_or_replacement(buf)
 }
 
 // Full SMTP DATA payload: dot-stuffed message plus the
@@ -1336,7 +1354,7 @@ pub fn parse_address(s: str) -> Result<Address, str> {
                     name.push(raw_name[i..end])
                     i = end
                 } else if b == 32 || local_char_ok(b) {
-                    name.push(raw_name[i..i + 1])
+                    name.push(ascii_byte_str(b))
                     i = i + 1
                 } else {
                     return .Err("validation: display name contains a special character; quote it")
@@ -1650,7 +1668,7 @@ fn safe_filename(name: str) -> str {
         }
         i = i + 1
     }
-    let out = buf.to_str() ?? ""
+    let out = utf8_or_replacement(buf)
     if out.is_empty() { "attachment".clone() } else { out }
 }
 
@@ -1672,11 +1690,11 @@ fn filename_params(name: str) -> Vec<str> {
         let attr_ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
             || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
         if attr_ok {
-            encoded.push(fname[i..i + 1])
+            encoded.push(ascii_byte_str(b))
         } else {
-            encoded.push("%${hex[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${hex[(b % 16).to_u64()..(b % 16).to_u64() + 1]}")
+            encoded.push("%${ascii_byte_str(hex.byte((b / 16).to_u64()))}${ascii_byte_str(hex.byte((b % 16).to_u64()))}")
         }
-        fallback.push(if b < 128 { fname[i..i + 1] } else { "_" })
+        fallback.push(if b < 128 { ascii_byte_str(b) } else { "_" })
         i = i + 1
     }
     ["filename=\"${fallback}\"", "filename*=UTF-8''${encoded}"]
@@ -1986,7 +2004,7 @@ pub fn build_mime(msg: Message) -> Result<str, str> {
         let ni: u64 = 0
         loop {
             if ni >= fname.len() { break }
-            ascii_name.push(if fname.byte(ni) < 128 { fname[ni..ni + 1] } else { "_" })
+            ascii_name.push(if fname.byte(ni) < 128 { ascii_byte_str(fname.byte(ni)) } else { "_" })
             ni = ni + 1
         }
         let name_param = "name=\"${ascii_name}\""
@@ -2390,7 +2408,7 @@ fn wire_atom(s: str) -> str {
         if b > 32 && b != 127 && b != 60 && b != 62 { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    utf8_or_replacement(buf)
 }
 
 pub fn ehlo_cmd(helo: str) -> str { "EHLO ${wire_atom(helo)}\r\n" }

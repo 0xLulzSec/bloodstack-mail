@@ -5,6 +5,42 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- QC siklus 2 (rebase ke main, pohon lama dibuang): the
+  hardening snapshot had been applied as an old tree over
+  main, silently reverting the diff4/diff5 fixes (checked
+  ENVELOPE parser, bracketed IP-literal hosts, FWS around
+  the `c=`/`q=` slash, outcome-cause wrapping, malformed
+  BODYSTRUCTURE refusal) and dropping their six named
+  tests. This tree is main plus only the genuine audit
+  hardening (absent-singleton oversigning, fail-closed
+  relaxed DMARC alignment, PREAUTH refusal, incremental
+  IMAP scan, ERR-003 UTF-8 helpers, pinned CI), with all
+  six tests restored alongside the three audit tests.
+  Breaking: the pure `dkim_canonicalize_body` /
+  `dkim_canonicalize_header` helpers now take the closed
+  `DkimCanonMode` enum instead of a mode string; parse
+  caller text with `dkim_canon_mode`, where an unknown
+  mode is a non-retryable `validation:` error on every
+  path (parser, sign `c=`, verify `c=`) instead of being
+  guessed as `simple` or `relaxed`. One named negative
+  test (`negative qc2 ...`); 138 tests declared in source
+  (135 in tests.blood + 3 in fuzz_tests.blood).
+
+- Audit hardening (bloodstack-mail tickets + PREAUTH): default
+  DKIM `h=` now names Cc/Reply-To and the other singletons even
+  when absent, so injecting one in transit breaks the signature;
+  relaxed DMARC alignment is fail-closed (direct subdomain
+  relationship only, known public suffixes never align) instead
+  of the last-two-labels approximation that aligned different
+  organizations under `co.uk`-style suffixes; a PREAUTH greeting
+  is refused at connect unless `allow_preauth` is set and mailbox
+  commands require an authenticated known user, closing the
+  PREAUTH skip-login path; IMAP response extraction is
+  incremental across chunks (O(N), not O(N^2) rescans of a
+  trickled literal). Breaking: sibling-subdomain DKIM alignment
+  no longer reports aligned, and PREAUTH servers need the
+  explicit opt-in to connect at all.
+
 - NOTICE landed: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (pinned anomalyco/blood v0.0.28, MIT, Copyright (c) 2026 Anomaly; tls.awslc FFI to host AWS-LC, not vendored). Pre-tag NOTICE blocker closed.
 
 ## [0.2.0] - 2027-01-01

@@ -326,8 +326,10 @@ RSA private key in PEM form (PKCS#1 or PKCS#8, 1024–4096 bit) for
 `ed25519-sha256` (RFC 8463). Canonicalization defaults to
 `relaxed/relaxed`; the signed header set defaults to From, To, Cc,
 Reply-To, Subject, Date, Message-ID, MIME-Version and Content-Type
-(those present), with From oversigned so a second From header added
-in transit breaks the signature.
+-- named in `h=` whether present or not, so a Cc/Reply-To added in
+transit to a message that had none also breaks the signature --
+with every signed singleton oversigned so a second instance added
+in transit breaks it too.
 
 The same machinery is available standalone:
 
@@ -533,8 +535,10 @@ modified UTF-7 pair.
 - DKIM covers rsa-sha256 and ed25519-sha256 with simple/relaxed
   canonicalization (FWS around the `c=`/`q=` slash, as in
   `c=relaxed / simple`, is accepted per the RFC 6376 grammar;
-  the pure `dkim_canonicalize_*` helpers fall back to `simple`,
-  the RFC default, for an unknown mode rather than guessing
+  the pure `dkim_canonicalize_*` helpers take the closed
+  `DkimCanonMode` enum -- parse caller text with
+  `dkim_canon_mode`, where an unknown mode name is a
+  `validation:` error, never guessed as `simple` or
   `relaxed`); no rsa-sha1 (deprecated by RFC 8301), no `l=`
   body-length tag, no `z=` copied headers, and verification checks
   one signature against a caller-supplied key — no DNS lookup or
@@ -564,8 +568,11 @@ modified UTF-7 pair.
   (SMTP and IMAP, including AUTHENTICATE and LOGINDISABLED), and a
   configured OAuth2 token never silently downgrades to password
   auth when the server hides XOAUTH2/OAUTHBEARER
-  (`allow_password_fallback` opts in). PREAUTH sessions are not
-  treated as the configured user unless `allow_preauth` is set.
+  (`allow_password_fallback` opts in). A PREAUTH greeting is
+  refused at connect unless `allow_preauth` is set, and mailbox
+  commands require an authenticated session with a known user
+  (or that explicit PREAUTH opt-in), so PREAUTH can never skip
+  login as an unknown identity.
 - Errors carry a category prefix (`config:`, `protocol:`,
   `auth:`, `tls:`, `budget:`, `validation:`, `transport:`,
   `ambiguous:`);
@@ -580,7 +587,13 @@ modified UTF-7 pair.
   `dkim_verify_detailed` for domain/selector/identity, strict
   From alignment (`aligned_from`: From domain equals `d=`
   exactly; no public-suffix list, so relaxed alignment is the
-  caller's PSL check) and expiry. Duplicate tags and `l=` are refused,
+  caller's PSL check) and expiry. The relaxed helper
+  (`dmarc_dkim_aligned` with `strict=false`) is fail-closed
+  without a public-suffix list: only a direct subdomain
+  relationship aligns, never sibling domains under a shared
+  tail (`other.co.uk` vs `example.co.uk`, `evil.co.uk` vs
+  `d=co.uk`); sign at the organizational domain or evaluate
+  DMARC with a real PSL in the caller. Duplicate tags and `l=` are refused,
   all signed singleton headers are oversigned, RSA signing needs
   >= 2048 bits. No SPF/DMARC evaluation or DNS lookup.
 - SMTP AUTH runs only when the server advertised the mechanism in
@@ -596,7 +609,7 @@ modified UTF-7 pair.
 
 ```bash
 blood check
-blood test    # 134 tests declared in source (131 in tests.blood +
+blood test    # 138 tests declared in source (135 in tests.blood +
               # 3 in fuzz_tests.blood), including deterministic
               # SMTP/IMAP parser fuzz; 10 are env-gated live tests
               # (vacuous without env), see tests.blood
