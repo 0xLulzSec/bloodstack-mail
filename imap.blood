@@ -24,6 +24,15 @@ pub struct ImapConfig {
     // or "auto" (XOAUTH2 when a token is set and offered).
     auth: str = "login",
     oauth_token: str = "",
+    // Timeouts in milliseconds, 1..600000; zero is rejected
+    // rather than meaning "wait forever". connect_timeout_ms
+    // bounds each resolved address, read_timeout_ms bounds
+    // waiting for the next chunk of a response (and the TLS
+    // handshake), write_timeout_ms bounds waiting for a write
+    // to make progress.
+    connect_timeout_ms: u64 = 10000,
+    read_timeout_ms: u64 = 30000,
+    write_timeout_ms: u64 = 30000,
 }
 
 pub struct Mailbox {
@@ -115,8 +124,8 @@ pub fn imap_tag(n: u64) -> str {
 }
 
 // Quote a string for IMAP, escaping backslash and double quote.
-// Callers reject CR/LF before quoting; a quoted string cannot
-// carry them.
+// Callers reject control bytes (CR, LF, NUL and friends)
+// before quoting; a quoted string cannot carry them.
 pub fn imap_quote(s: str) -> str {
     let out = "\"".clone()
     let i: u64 = 0
@@ -198,10 +207,47 @@ pub fn imap_valid_seq_set(s: str) -> bool {
 
 // SEARCH criteria are passed through as written (for example
 // "ALL", "UNSEEN", "FROM \"ana@example.com\""); the one hard
-// rule enforced here is no CR/LF, so a criterion cannot smuggle
-// in a second command.
+// rule enforced here is no control bytes (CR, LF, NUL and
+// friends), so a criterion cannot smuggle in a second command.
 pub fn imap_valid_criteria(s: str) -> bool {
-    !s.trim().is_empty() && !has_crlf(s)
+    !s.trim().is_empty() && !has_ctl(s)
+}
+
+// Config checked before any socket opens, mirroring
+// validate_config on the SMTP side.
+pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
+    let tls_mode = lower(config.tls)
+    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
+        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
+    }
+    let auth_mode = lower(config.auth)
+    if auth_mode != "login" && auth_mode != "xoauth2" && auth_mode != "oauthbearer"
+        && auth_mode != "cram-md5" && auth_mode != "auto" && !auth_mode.is_empty() {
+        return .Err("unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)")
+    }
+    if config.host.is_empty() || has_ctl(config.host)
+        || config.host.contains(" ") || config.host.contains("\t") {
+        return .Err("invalid imap host: ${config.host}")
+    }
+    if config.port == 0 || config.port > 65535 {
+        return .Err("invalid imap port: ${config.port}")
+    }
+    if !timeout_ms_ok(config.connect_timeout_ms) {
+        return .Err("connect_timeout_ms must be between 1 and 600000")
+    }
+    if !timeout_ms_ok(config.read_timeout_ms) {
+        return .Err("read_timeout_ms must be between 1 and 600000")
+    }
+    if !timeout_ms_ok(config.write_timeout_ms) {
+        return .Err("write_timeout_ms must be between 1 and 600000")
+    }
+    if has_ctl(config.username) || has_ctl(config.password) || has_ctl(config.oauth_token) {
+        return .Err("imap credential contains a control character")
+    }
+    if has_ctl(config.tls_server_name) || config.tls_server_name.contains(" ") {
+        return .Err("invalid TLS server name")
+    }
+    .Ok(true)
 }
 
 // ---------- response extraction (pure) ----------
@@ -233,6 +279,10 @@ fn imap_literal_len(segment: str) -> Option<u64> {
     }
     try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
 }
+
+// Resource budget: a buffered IMAP response above this size is
+// refused by the read loop instead of buffering without bound.
+pub const MAX_IMAP_RESPONSE_BYTES: u64 = 67108864
 
 pub struct ImapExtract {
     complete: bool = false,
@@ -627,6 +677,9 @@ fn imap_as_config(config: ImapConfig) -> Config {
         port: config.port,
         tls_server_name: config.tls_server_name.clone(),
         tls_root_pem: config.tls_root_pem.clone(),
+        connect_timeout_ms: config.connect_timeout_ms,
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
     }
 }
 
@@ -640,12 +693,12 @@ fn imap_read_response(move conn: Conn, tag: str) -> (Conn, Result<ImapResponse, 
             cur.buffer = ex.rest.clone()
             return (cur, .Ok(ex.response))
         }
-        if cur.buffer.len() > 67108864 {
-            return (cur, .Err("imap response exceeds 64 MiB limit"))
+        if cur.buffer.len() > MAX_IMAP_RESPONSE_BYTES {
+            return (cur, .Err("imap response exceeds ${MAX_IMAP_RESPONSE_BYTES} byte budget"))
         }
-        let (next, ok) = conn_read_more(move cur)
+        let (next, got) = conn_read_more(move cur)
         cur = next
-        if !ok { return (cur, .Err("connection closed while reading imap response")) }
+        if got is .Err(m) { return (cur, .Err("${m} while reading imap response")) }
     }
 }
 
@@ -682,9 +735,9 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
     let verb_parts = command.split(" ")
     let verb = if verb_parts.is_empty() { "command".clone() } else { upper(verb_parts[0]) }
     let (c1, wrote) = conn_write(move conn, "${tag} ${command}\r\n")
-    if !wrote {
+    if wrote is .Err(m) {
         let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
-        return (back, .Err("write failed during imap ${verb}"))
+        return (back, .Err("${m} during imap ${verb}"))
     }
     let (c2, resp) = imap_read_response(move c1, tag)
     if resp is .Err(m) {
@@ -711,9 +764,9 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
         }
         let (c3, wrote2) = conn_write(move conn_now, "${answer}\r\n")
         conn_now = c3
-        if !wrote2 {
+        if wrote2 is .Err(m) {
             let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
-            return (back, .Err("write failed during imap ${verb} continuation"))
+            return (back, .Err("${m} during imap ${verb} continuation"))
         }
         let (c4, resp2) = imap_read_response(move conn_now, tag)
         conn_now = c4
@@ -754,23 +807,16 @@ pub fn imap_capability(move session: Imap) -> (Imap, Result<Vec<str>, str>)
 // has been sent. Capabilities are fetched before and (after an
 // upgrade) again, since servers change them across STARTTLS.
 pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
+    let config_ok = validate_imap_config(config)
+    if config_ok is .Err(m) { return .Err(m.clone()) }
     let tls_mode = lower(config.tls)
-    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
-        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
-    }
-    if config.host.is_empty() || has_crlf(config.host) || config.host.contains(" ") {
-        return .Err("invalid imap host: ${config.host}")
-    }
-    if config.port == 0 || config.port > 65535 {
-        return .Err("invalid imap port: ${config.port}")
-    }
     let addrs = resolve_addrs(config.host, config.port)
     if addrs.is_empty() { return .Err("cannot resolve ${config.host}") }
-    let fd = match dial(addrs, 0) {
+    let fd = match dial(addrs, 0, config.connect_timeout_ms) {
         .Some(f) => f,
-        .None => return .Err("cannot connect to ${config.host}:${config.port}"),
+        .None => return .Err("cannot connect to ${config.host}:${config.port} within ${config.connect_timeout_ms} ms per address"),
     }
     let transport: Transport = if tls_mode == "implicit" {
         match upgrade_tls(imap_as_config(config), move fd) {
@@ -778,7 +824,12 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
             .Err(m) => return .Err("implicit TLS failed for ${config.host}: ${m}"),
         }
     } else { .Plain(fd) }
-    let conn = Conn { transport, buffer: "".clone() }
+    let conn = Conn {
+        transport,
+        buffer: "".clone(),
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
+    }
     let (c1, greeting_r) = imap_read_response(move conn, "")
     if greeting_r is .Err(m) { conn_close(move c1); return .Err(m.clone()) }
     let greeting = match greeting_r { .Ok(v) => v, .Err(_) => ImapResponse {} }
@@ -834,7 +885,12 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
             .Err(m) => return .Err("STARTTLS failed for ${config.host}: ${m}"),
         }
         let upgraded = Imap {
-            conn: Conn { transport: new_t, buffer: "".clone() },
+            conn: Conn {
+                transport: new_t,
+                buffer: "".clone(),
+                read_timeout_ms: config.read_timeout_ms,
+                write_timeout_ms: config.write_timeout_ms,
+            },
             next_tag,
             capabilities: [],
             greeting: greet,
@@ -859,7 +915,7 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
 pub fn imap_login(move session: Imap, username: str, password: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    if username.is_empty() || has_crlf(username) || has_crlf(password) {
+    if username.is_empty() || has_ctl(username) || has_ctl(password) {
         return (session, .Err("invalid imap username or password"))
     }
     if session.authenticated {
@@ -880,7 +936,7 @@ pub fn imap_login(move session: Imap, username: str, password: str) -> (Imap, Re
 
 // Connect, then LOGIN with the credentials from the config.
 pub fn imap_connect_login(config: ImapConfig) -> Result<Imap, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
     let session = match imap_connect(config) {
         .Ok(v) => v,
@@ -916,8 +972,8 @@ pub fn imap_connect_login(config: ImapConfig) -> Result<Imap, str>
 pub fn imap_list(move session: Imap, reference: str, pattern: str) -> (Imap, Result<Vec<Mailbox>, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    if has_crlf(reference) || has_crlf(pattern) {
-        return (session, .Err("list reference or pattern contains a newline"))
+    if has_ctl(reference) || has_ctl(pattern) {
+        return (session, .Err("list reference or pattern contains a control character"))
     }
     let (s1, resp) = imap_exec(move session, "LIST ${imap_quote(imap_mutf7_encode(reference))} ${imap_quote(imap_mutf7_encode(pattern))}")
     if resp is .Err(m) { return (s1, .Err(m.clone())) }
@@ -928,7 +984,7 @@ pub fn imap_list(move session: Imap, reference: str, pattern: str) -> (Imap, Res
 fn imap_select_impl(move session: Imap, mailbox: str, verb: str) -> (Imap, Result<SelectInfo, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    if mailbox.is_empty() || has_crlf(mailbox) {
+    if mailbox.is_empty() || has_ctl(mailbox) {
         return (session, .Err("invalid mailbox name"))
     }
     let (s1, resp) = imap_exec(move session, "${verb} ${imap_quote(imap_mutf7_encode(mailbox))}")
@@ -1429,7 +1485,7 @@ pub fn imap_append_cmd(tag: str, mailbox: str, flags: Vec<str>, date: str, size:
 }
 
 fn valid_flag(flag: str) -> bool {
-    if flag.is_empty() || has_crlf(flag) { return false }
+    if flag.is_empty() || has_ctl(flag) { return false }
     let i: u64 = 0
     loop {
         if i >= flag.len() { break }
@@ -1457,7 +1513,7 @@ fn imap_simple(move session: Imap, command: str) -> (Imap, Result<str, str>)
 }
 
 fn mailbox_arg(mailbox: str) -> Result<str, str> {
-    if mailbox.is_empty() || has_crlf(mailbox) {
+    if mailbox.is_empty() || has_ctl(mailbox) {
         return .Err("invalid mailbox name")
     }
     .Ok(imap_quote(imap_mutf7_encode(mailbox)))
@@ -1532,7 +1588,7 @@ pub fn imap_append(move session: Imap, mailbox: str, flags: Vec<str>, date: str,
 {
     let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
     if !valid_flags(flags) { return (session, .Err("invalid flag in APPEND")) }
-    if has_crlf(date) { return (session, .Err("invalid APPEND date")) }
+    if has_ctl(date) { return (session, .Err("invalid APPEND date")) }
     let wire = to_crlf(message)
     let command = "APPEND ${arg}".clone()
     if !flags.is_empty() { command.push(" (${std.text.join(flags, " ")})") }
@@ -1642,7 +1698,7 @@ pub fn imap_uid_expunge(move session: Imap, uid_set: str) -> (Imap, Result<str, 
 fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, secret: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    if username.is_empty() || has_crlf(username) || has_crlf(secret) {
+    if username.is_empty() || has_ctl(username) || has_ctl(secret) {
         return (session, .Err("invalid imap username or credential"))
     }
     if session.authenticated {
@@ -1712,9 +1768,9 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
     next_tag = next_tag + 1
     let (c1, wrote) = conn_write(move conn, "${tag} IDLE\r\n")
     let rebuild = Imap { conn: c1, next_tag, capabilities: capabilities.clone(), greeting: greeting.clone(), selected: selected.clone(), username: username.clone(), secure, authenticated, alive }
-    if !wrote {
+    if wrote is .Err(m) {
         let Imap { conn: cx, .. } = move rebuild
-        return (Imap { conn: cx, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("write failed during imap IDLE"))
+        return (Imap { conn: cx, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("${m} during imap IDLE"))
     }
     let Imap { conn: c2, .. } = move rebuild
     let (c3, resp) = imap_read_response(move c2, tag)
@@ -1730,7 +1786,8 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
         if line.starts_with("* ") { updates.push(line.clone()) }
     }
     let conn_now = conn_set_nonblocking(move c3, true)
-    let polls = timeout_secs * 20
+    let capped_secs = if timeout_secs > 86400 { 86400 } else { timeout_secs }
+    let polls = capped_secs * 20
     let poll: u64 = 0
     loop {
         // Drain complete untagged lines already buffered.
@@ -1763,9 +1820,11 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
         poll = poll + 1
     }
     let (c4, wrote2) = conn_write(move conn_now, "DONE\r\n")
-    let c5 = conn_set_nonblocking(move c4, false)
-    if !wrote2 {
-        return (Imap { conn: c5, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("write failed ending imap IDLE"))
+    // Sockets stay non-blocking for their whole life; reads and
+    // writes enforce their timeouts by polling.
+    let c5 = conn_set_nonblocking(move c4, true)
+    if wrote2 is .Err(m) {
+        return (Imap { conn: c5, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("${m} ending imap IDLE"))
     }
     let (c6, resp2) = imap_read_response(move c5, tag)
     if resp2 is .Err(m) {

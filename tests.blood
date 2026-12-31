@@ -893,3 +893,318 @@ test "interop smtp and imap wire fixtures" {
     assert imap_header_value(fetched[0].headers, "Subject") == "Halo dari mock"
     assert imap_search_cmd("a002", "ALL", false) == "a002 SEARCH ALL\r\n"
 }
+
+// ---------- injection, capabilities, entropy, timeouts ----------
+
+fn mime_is_err(msg: Message) -> bool { build_mime(msg) is .Err(_) }
+
+test "header injection rejected on every field" {
+    let evil = "\r\nBcc: evil@example.com"
+    let nul = "x\u{0}y"
+    let m = sample()
+    m.from = named("Ana${evil}", "ana@example.com")
+    assert mime_is_err(m)
+    let m = sample()
+    m.from = named("Ana", "ana@example.com${evil}")
+    assert mime_is_err(m)
+    let m = sample()
+    m.to = [named("Budi${evil}", "budi@example.com")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.to = [named(nul, "budi@example.com")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.cc = [named("C${evil}", "c@example.com")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.bcc = [named("D${evil}", "d@example.com")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.bcc = [address("d@example.com${nul}")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.reply_to = named("R${evil}", "r@example.com")
+    assert mime_is_err(m)
+    let m = sample()
+    m.reply_to = named("R", "r@example.com${evil}")
+    assert mime_is_err(m)
+    let m = sample()
+    m.reply_to = named("R", "")
+    assert mime_is_err(m)
+    let m = sample()
+    m.subject = "Hi${nul}".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.date = "Thu, 01 Jan 1970${evil}".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.message_id = "<t1@example.com>${evil}".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.message_id = "t1@example.com".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("X-Test${evil}", "v")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("X-Test", "v${evil}")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("X-Test", nul.clone())]
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("Bcc", "evil@example.com")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("content-type", "text/html")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.headers = [("X Bad", "v")]
+    assert mime_is_err(m)
+    let m = sample()
+    m.boundary = "b${evil}".clone()
+    assert mime_is_err(m)
+    let m = sample()
+    m.attachments = [attachment("a${evil}.txt", "text/plain", std.bytes.of_str("x"))]
+    assert mime_is_err(m)
+    let m = sample()
+    m.attachments = [attachment("a.txt", "text/plain${evil}", std.bytes.of_str("x"))]
+    assert mime_is_err(m)
+    let m = sample()
+    m.attachments = [attachment("a.txt", "text/plain; name=\"x\"", std.bytes.of_str("x"))]
+    assert mime_is_err(m)
+    let m = sample()
+    m.attachments = [inline_image("id${evil}", "image/png", std.bytes.of_str("x"))]
+    assert mime_is_err(m)
+    let m = sample()
+    m.text = "body${nul}".clone()
+    assert mime_is_err(m)
+    // A clean custom header still works.
+    let m = sample()
+    m.headers = [("X-Campaign", "januari")]
+    assert build_mime(m) is .Ok(_)
+}
+
+test "address validation rejects controls and non-ascii" {
+    assert !is_valid_address(" ana@example.com")
+    assert !is_valid_address("ana@example.com ")
+    assert !is_valid_address("ana\u{0}@example.com")
+    assert !is_valid_address("ana\t@example.com")
+    assert !is_valid_address("é@example.com")
+    assert !is_valid_address("ana@exämple.com")
+    assert parse_address("Ana\r\nBcc: e@example.com <ana@example.com>") is .Err(_)
+    assert parse_address("Ana\u{0} <ana@example.com>") is .Err(_)
+    // Quotes and backslashes in a display name stay quoted.
+    assert format_address(named("A \"B\" \\ C", "ana@example.com"))
+        == "\"A \\\"B\\\" \\\\ C\" <ana@example.com>"
+}
+
+test "smtp capability parsing" {
+    let r = parse_reply("250-mock.example.com\r\n250-STARTTLS\r\n250-AUTH=PLAIN\tLOGIN  CRAM-MD5\r\n250-AUTH XOAUTH2 PLAIN\r\n250-8BITMIME\r\n250 SIZE 10485760\r\n")
+    let caps = match r { .Ok(v) => capabilities(v), .Err(_) => [] }
+    assert has_capability(caps, "STARTTLS")
+    assert has_capability(caps, "8bitmime")
+    assert !has_capability(caps, "STARTTLSX")
+    let mechs = auth_mechanisms(caps)
+    assert mechs.contains("PLAIN") && mechs.contains("LOGIN")
+    assert mechs.contains("CRAM-MD5") && mechs.contains("XOAUTH2")
+    let parsed = match smtp_capabilities(caps) { .Ok(v) => v, .Err(_) => SmtpCapabilities {} }
+    assert parsed.starttls && parsed.eight_bit_mime
+    assert parsed.size_advertised && parsed.size_limit == 10485760
+    // Extension on the first reply line is kept, greeting is not.
+    let r2 = parse_reply("250-STARTTLS\r\n250 AUTH PLAIN\r\n")
+    let caps2 = match r2 { .Ok(v) => capabilities(v), .Err(_) => [] }
+    assert has_capability(caps2, "STARTTLS")
+    let r3 = parse_reply("250 mock.example.com\r\n")
+    let caps3: Vec<str> = match r3 { .Ok(v) => capabilities(v), .Err(_) => ["x".clone()] }
+    assert caps3.is_empty()
+    // Malformed SIZE is an error, never read as unlimited.
+    assert smtp_capabilities(["SIZE abc"]) is .Err(_)
+    assert smtp_capabilities(["SIZE -1"]) is .Err(_)
+    assert smtp_capabilities(["SIZE"]) is .Err(_)
+    assert smtp_capabilities(["SIZE 99999999999999999999999999"]) is .Err(_)
+    let zero = match smtp_capabilities(["SIZE 0"]) { .Ok(v) => v, .Err(_) => SmtpCapabilities {} }
+    assert zero.size_advertised && zero.size_limit == 0
+    assert check_smtp_limits(["SIZE 0"], "a long enough message body") is .Ok(_)
+}
+
+test "smtp size and 8bitmime enforcement" {
+    assert check_smtp_limits(["SIZE 10"], "12345678901") is .Err(_)
+    assert check_smtp_limits(["SIZE 10"], "1234567890") is .Ok(_)
+    assert check_smtp_limits([], "plain ascii") is .Ok(_)
+    assert mime_needs_8bitmime("café")
+    assert !mime_needs_8bitmime("cafe")
+    assert check_smtp_limits([], "café") is .Err(_)
+    assert check_smtp_limits(["8BITMIME"], "café") is .Ok(_)
+    // MAIL FROM parameters only for advertised extensions.
+    assert mail_from_cmd_for("ana@example.com", [], "body")
+        == "MAIL FROM:<ana@example.com>\r\n"
+    assert mail_from_cmd_for("ana@example.com", ["SIZE 100"], "body")
+        == "MAIL FROM:<ana@example.com> SIZE=4\r\n"
+    assert mail_from_cmd_for("ana@example.com", ["SIZE 100", "8BITMIME"], "café")
+        == "MAIL FROM:<ana@example.com> SIZE=5 BODY=8BITMIME\r\n"
+    // AUTH is enforced against the advertisement.
+    assert choose_auth("auto", []) is .Err(_)
+    assert choose_auth("plain", []) is .Err(_)
+    assert choose_auth("none", []) is .Ok(_)
+}
+
+test "mock enforces size 8bitmime and auth advertisement" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    // SIZE smaller than the built message: refused before MAIL FROM,
+    // so only greeting and EHLO replies are consumed.
+    let small: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 SIZE 10\r\n",
+    ]
+    let r = run_mock(config, sample(), small)
+    assert match r { .Err(m) => m.contains("SIZE"), .Ok(_) => false }
+    // 8-bit attachment filename without 8BITMIME: refused.
+    let msg8 = sample()
+    msg8.attachments = [attachment("café.txt", "text/plain", std.bytes.of_str("x"))]
+    let no8: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 SIZE 10485760\r\n",
+    ]
+    let r8 = run_mock(config, msg8, no8)
+    assert match r8 { .Err(m) => m.contains("8BITMIME"), .Ok(_) => false }
+    // With 8BITMIME and SIZE offered, both parameters are declared.
+    let with8: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250-8BITMIME\r\n250 SIZE 10485760\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent_r = run_mock(config, msg8, with8)
+    let sent = match sent_r { .Ok(v) => v, .Err(_) => [] }
+    assert sent.len() == 6
+    assert sent[1].starts_with("MAIL FROM:<ana@example.com> SIZE=")
+    assert sent[1].contains("BODY=8BITMIME")
+    // Credentials are not sent when AUTH was not advertised.
+    let auth_config = Config {
+        host: "127.0.0.1", helo: "example.com", tls: "plain",
+        auth: "auto", username: "ana@example.com", password: "secret",
+    }
+    let no_auth: Vec<str> = ["220 ready\r\n", "250 localhost\r\n"]
+    let ra = run_mock(auth_config, sample(), no_auth)
+    assert match ra { .Err(m) => m.contains("AUTH"), .Ok(_) => false }
+    // Injection and bad config are refused before the dialogue.
+    let bad_msg = sample()
+    bad_msg.subject = "Hi\r\nBcc: evil@example.com".clone()
+    assert run_mock(config, bad_msg, no_auth) is .Err(_)
+    let bad_config = Config { host: "127.0.0.1", helo: "x\r\nQUIT", tls: "plain", auth: "none" }
+    assert run_mock(bad_config, sample(), no_auth) is .Err(_)
+}
+
+test "tls seed entropy validation" {
+    assert tls_seed_from_entropy([]) is .Err(_)
+    assert tls_seed_from_entropy(std.bytes.of_str("short")) is .Err(_)
+    let long = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 33 { break }
+        long.push((i + 1).to_u8())
+        i = i + 1
+    }
+    assert tls_seed_from_entropy(long) is .Err(_)
+    let same = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 32 { break }
+        same.push(7)
+        j = j + 1
+    }
+    assert tls_seed_from_entropy(same) is .Err(_)
+    let good = Vec.new<u8>()
+    let k: u64 = 0
+    loop {
+        if k >= 32 { break }
+        good.push((k * 7 + 1).to_u8())
+        k = k + 1
+    }
+    assert tls_seed_from_entropy(good) is .Ok(_)
+    // Fresh OS entropy per call: two seeds differ.
+    provide { std.sys.Host } {
+        let a = match os_tls_seed() { .Ok(v) => v, .Err(_) => [0u8; 32] }
+        let b = match os_tls_seed() { .Ok(v) => v, .Err(_) => [0u8; 32] }
+        assert a != [0u8; 32]
+        assert a != b
+    }
+}
+
+test "config timeout and field validation" {
+    assert validate_config(Config {}) is .Ok(_)
+    assert validate_imap_config(ImapConfig {}) is .Ok(_)
+    let c = Config {}
+    c.connect_timeout_ms = 0
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.read_timeout_ms = 0
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.write_timeout_ms = 600001
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.helo = "x\r\nQUIT".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.host = "bad host".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.port = 0
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.username = "ana\u{0}".clone()
+    assert validate_config(c) is .Err(_)
+    let c = Config {}
+    c.password = "s\u{0}ecret".clone()
+    assert validate_config(c) is .Err(_)
+    let ic = ImapConfig {}
+    ic.read_timeout_ms = 0
+    assert validate_imap_config(ic) is .Err(_)
+    assert !imap_valid_criteria("ALL\u{0}")
+    assert !imap_valid_criteria("ALL\r\nLOGOUT")
+    assert imap_valid_criteria("UNSEEN")
+}
+
+test "connect timeout bounds dialing" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let config = Config {
+            host: "10.255.255.1", port: 2525, helo: "example.com",
+            tls: "plain", auth: "none",
+            connect_timeout_ms: 300, read_timeout_ms: 300, write_timeout_ms: 300,
+        }
+        let start = std.sys.Clock.wall().ns
+        let result = send(config, sample())
+        let elapsed_ms = (std.sys.Clock.wall().ns - start) / 1000000
+        assert result is .Err(_)
+        assert elapsed_ms < 10000
+    }
+}
+
+test "read timeout against silent server (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let port_text: str = std.sys.Env.var("MAIL_TEST_SILENT_PORT") ?? ""
+        if !port_text.is_empty() {
+            let port = try { std.num.parse_u64(port_text)? } catch { _ => 0 }
+            let config = Config {
+                host: "127.0.0.1", port, helo: "example.com",
+                tls: "plain", auth: "none",
+                connect_timeout_ms: 2000, read_timeout_ms: 300, write_timeout_ms: 300,
+            }
+            let start = std.sys.Clock.wall().ns
+            let result = send(config, sample())
+            let elapsed_ms = (std.sys.Clock.wall().ns - start) / 1000000
+            assert match result { .Err(m) => m.contains("timed out"), .Ok(_) => false }
+            assert elapsed_ms < 5000
+            let iconfig = ImapConfig {
+                host: "127.0.0.1", port, tls: "plain",
+                connect_timeout_ms: 2000, read_timeout_ms: 300, write_timeout_ms: 300,
+            }
+            let iresult = imap_connect(iconfig)
+            assert match iresult {
+                .Err(m) => m.contains("timed out"),
+                .Ok(session) => { imap_close(move session); false },
+            }
+        }
+    }
+}

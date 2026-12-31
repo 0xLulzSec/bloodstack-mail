@@ -1,0 +1,92 @@
+namespace bloodstack_mail
+
+// Deterministic parser fuzz harness: fixed seed wire text mutated by
+// a fixed-seed LCG for a bounded number of iterations. Parsers must
+// return a value or an Err; a crash, panic, or hang fails the test.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn trust_mutate(seed: str, state: u64) -> str {
+    let alphabet = "0123456789ABCDEFabcdef .-*+{}()[]<>\"@/:=_\\\r\n\t"
+    let out = seed.clone()
+    if out.is_empty() { return out }
+    let s = trust_next(state)
+    let pos = s % out.len()
+    s = trust_next(s)
+    let ch = alphabet[s % alphabet.len()..s % alphabet.len() + 1]
+    "${out[0..pos]}${ch}${out[pos + 1..out.len()]}"
+}
+
+test "fuzz smtp and imap parsers deterministic corpus" {
+    let smtp_seeds = [
+        "250-mail.example.com\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n",
+        "220 mail.example.com ESMTP ready\r\n",
+        "535 5.7.8 authentication failed\r\n",
+        "354 End data with <CR><LF>.<CR><LF>\r\n",
+    ]
+    let imap_seeds = [
+        "* OK [CAPABILITY IMAP4rev1 STARTTLS] ready\r\na001 OK done\r\n",
+        "* 3 EXISTS\r\n* 1 RECENT\r\n* OK [UIDVALIDITY 42] ok\r\na002 OK [READ-WRITE] done\r\n",
+        "* LIST (\\HasNoChildren) \"/\" INBOX\r\na003 OK done\r\n",
+        "* SEARCH 2 4 9\r\na004 OK done\r\n",
+        "* 1 FETCH (UID 7 FLAGS (\\Seen) RFC822.HEADER {12}\r\nSubject: hi\r\n)\r\na005 OK done\r\n",
+    ]
+    let state: u64 = 55501234
+    let iter: u64 = 0
+    loop {
+        if iter >= 2000 { break }
+        state = trust_next(state)
+        let reply = trust_mutate(smtp_seeds[state % smtp_seeds.len()], state)
+        let r = parse_reply(reply)
+        assert r is .Ok(_) || r is .Err(_)
+        let _complete = reply_complete(reply)
+        state = trust_next(state)
+        let wire = trust_mutate(imap_seeds[state % imap_seeds.len()], state)
+        let ex = imap_extract(wire, "a001")
+        let lines = ex.response.lines
+        let _caps = imap_parse_capabilities(lines)
+        let _boxes = imap_parse_list(lines)
+        let _sel = imap_parse_select(lines, ex.response.tagged, "INBOX")
+        let _found = imap_parse_search(lines)
+        let _msgs = imap_parse_fetch(lines, "headers")
+        let _env = imap_parse_envelope(wire)
+        let _parts = imap_parse_structure(wire)
+        let b = base64_decode(wire)
+        assert b is .Ok(_) || b is .Err(_)
+        let _hdr = decode_header(wire)
+        let _addr = parse_address(wire)
+        iter = iter + 1
+    }
+}
+
+test "budget smtp reply and message size caps" {
+    let big_reply = "250-"
+    loop {
+        if big_reply.len() > MAX_SMTP_REPLY_BYTES { break }
+        big_reply = "${big_reply}${big_reply}"
+    }
+    assert parse_reply(big_reply) is .Err(m) && m.contains("budget")
+    assert parse_reply("250 ok\r\n") is .Ok(v) && v.code == 250
+
+    let msg = sample()
+    let big_text = "x"
+    loop {
+        if big_text.len() > MAX_MESSAGE_BYTES { break }
+        big_text = "${big_text}${big_text}"
+    }
+    msg.text = big_text
+    assert validate_message(msg) is .Err(m) && m.contains("budget")
+    assert build_mime(msg) is .Err(_)
+
+    let many = sample()
+    let i: u64 = 0
+    loop {
+        if i > MAX_RECIPIENTS { break }
+        many.to.push(named("U${i}", "u${i}@example.com"))
+        i = i + 1
+    }
+    assert validate_message(many) is .Err(m) && m.contains("budget")
+    assert validate_message(sample()) is .Ok(_)
+}

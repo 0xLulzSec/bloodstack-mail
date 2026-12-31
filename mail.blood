@@ -7,6 +7,15 @@ namespace bloodstack_mail
 // as base64, optional DKIM signing (dkim.blood).
 // See README for the full API and limits.
 
+// Resource budgets: an SMTP reply above MAX_SMTP_REPLY_BYTES, a
+// message whose subject/body/attachment bytes total above
+// MAX_MESSAGE_BYTES, or more than MAX_RECIPIENTS recipients is
+// refused before sending. The IMAP response budget is
+// MAX_IMAP_RESPONSE_BYTES in imap.blood.
+pub const MAX_SMTP_REPLY_BYTES: u64 = 65536
+pub const MAX_MESSAGE_BYTES: u64 = 26214400
+pub const MAX_RECIPIENTS: u64 = 1000
+
 pub struct Address {
     name: str = "",
     email: str = "",
@@ -56,6 +65,15 @@ pub struct Config {
     oauth_token: str = "",
     tls_server_name: str = "",
     tls_root_pem: str = "",
+    // Timeouts in milliseconds. Every value must be between 1 and
+    // 600000; zero is rejected rather than meaning "wait forever".
+    // connect_timeout_ms bounds each resolved address in turn,
+    // read_timeout_ms bounds waiting for the next chunk of a reply
+    // (and the TLS handshake), and write_timeout_ms bounds waiting
+    // for a write to make progress.
+    connect_timeout_ms: u64 = 10000,
+    read_timeout_ms: u64 = 30000,
+    write_timeout_ms: u64 = 30000,
     // DKIM signing (see dkim.blood). Signing happens when
     // dkim_domain, dkim_selector and a key are all set.
     dkim_domain: str = "",
@@ -97,7 +115,52 @@ fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
     r.ok()
 }
 
-fn has_crlf(s: str) -> bool { s.contains("\r") || s.contains("\n") }
+// True when the value carries a C0 control byte other than tab, or
+// DEL. That covers CR, LF and NUL, so header fields checked with
+// this can never break out of their own header line, and command
+// arguments checked with it can never start a second command.
+fn has_ctl(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn is_token_char(b: u8) -> bool {
+    // RFC 7230 token characters, for header names and media types.
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+        || b == 42 || b == 43 || b == 45 || b == 46 || b == 94
+        || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if !is_token_char(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Split on runs of space/tab, dropping empty pieces.
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for piece in s.replace("\t", " ").split(" ") {
+        if !piece.is_empty() { out.push(piece.clone()) }
+    }
+    out
+}
+
+fn timeout_ms_ok(ms: u64) -> bool { ms >= 1 && ms <= 600000 }
 
 fn is_ascii(s: str) -> bool {
     let i: u64 = 0
@@ -333,18 +396,18 @@ pub fn to_crlf(s: str) -> str {
 // SMTP DATA transparency: lines starting with '.' get an extra dot.
 pub fn dot_stuff(s: str) -> str {
     let body = to_crlf(s)
-    let out = "".clone()
+    let buf = std.bytes.Bytes.new()
     let at_start = true
     let i: u64 = 0
     loop {
         if i >= body.len() { break }
         let b = body.byte(i)
-        if at_start && b == 46 { out.push(".") }
-        out.push(body[i..i + 1])
+        if at_start && b == 46 { buf.push_byte(46) }
+        buf.push_byte(b)
         at_start = b == 10
         i = i + 1
     }
-    out
+    buf.to_str() ?? ""
 }
 
 // ---------- address validation ----------
@@ -354,8 +417,12 @@ fn local_char_ok(b: u8) -> bool {
     if b >= 97 && b <= 122 { return true }
     if b >= 48 && b <= 57 { return true }
     // ! # $ % & ' * + - / = ? ^ _ ` { | } ~ .
-    let specials = "!#$%&'*+-/=?^_`{|}~."
-    specials.contains(std.bytes.to_str([b]) ?? "?")
+    // Compared byte by byte: a non-ASCII byte must fail here, not
+    // slip through a string conversion fallback.
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39
+        || b == 42 || b == 43 || b == 45 || b == 47 || b == 61
+        || b == 63 || b == 94 || b == 95 || b == 96 || b == 123
+        || b == 124 || b == 125 || b == 126 || b == 46
 }
 
 fn label_char_ok(b: u8) -> bool {
@@ -363,8 +430,11 @@ fn label_char_ok(b: u8) -> bool {
 }
 
 pub fn is_valid_address(email: str) -> bool {
-    let e = email.trim()
-    if e.is_empty() || e.len() > 254 || has_crlf(e) || e.contains(" ") { return false }
+    // No trimming: surrounding whitespace, CR, LF, NUL or any other
+    // control byte makes the address invalid as written, because
+    // the value is placed verbatim in headers and envelope commands.
+    let e = email.clone()
+    if e.is_empty() || e.len() > 254 || has_ctl(e) || e.contains(" ") || e.contains("\t") { return false }
     let at = find_opt(e, "@", 0)
     if at is .None { return false }
     let split = at ?? 0
@@ -409,7 +479,7 @@ pub fn is_valid_address(email: str) -> bool {
 // Parse "Name <a@b.c>", "\"Name\" <a@b.c>" or a bare "a@b.c".
 pub fn parse_address(s: str) -> Result<Address, str> {
     let t = s.trim()
-    if has_crlf(t) { return .Err("address contains a newline") }
+    if has_ctl(t) { return .Err("address contains a control character") }
     let lt = find_opt(t, "<", 0)
     if lt is .Some(open) {
         if !t.ends_with(">") { return .Err("address is not closed with >: ${s}") }
@@ -427,8 +497,13 @@ pub fn parse_address(s: str) -> Result<Address, str> {
 
 pub fn format_address(a: Address) -> str {
     if a.name.is_empty() { return a.email.clone() }
-    if is_ascii(a.name) && !a.name.contains("\"") && !a.name.contains("<") {
-        return "\"${a.name}\" <${a.email}>"
+    if is_ascii(a.name) {
+        // Quoted-string with backslash escaping, so a display name
+        // carrying a quote, angle bracket or backslash stays inside
+        // the quotes. Callers validate first: control bytes in a
+        // name are rejected by validate_message, never emitted.
+        let escaped = a.name.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "\"${escaped}\" <${a.email}>"
     }
     "${encode_header(a.name)} <${a.email}>"
 }
@@ -476,8 +551,32 @@ fn boundary_for(msg: Message, tag: str) -> str {
     "=_bloodstack_mail_${std.enc.hex_str(digest.slice(0, 12))}_${tag}"
 }
 
+// A body may go out as 7bit only when every byte is printable
+// ASCII (tab, CR and LF aside) and no line approaches the SMTP
+// 1000-octet line limit. Anything else is base64, so the wire
+// form never needs 8BITMIME for the body itself.
+fn body_is_7bit(body: str) -> bool {
+    let line_len: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if b == 10 {
+            line_len = 0
+        } else if b == 13 {
+            // counted with the LF that follows
+        } else {
+            if (b < 32 && b != 9) || b >= 127 { return false }
+            line_len = line_len + 1
+            if line_len > 900 { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
 fn text_part(content_type: str, body: str) -> str {
-    if is_ascii(body) {
+    if body_is_7bit(body) {
         "Content-Type: ${content_type}; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n${to_crlf(body)}"
     } else {
         "Content-Type: ${content_type}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64_wrapped(std.bytes.of_str(body))}"
@@ -500,48 +599,213 @@ fn body_part(msg: Message) -> str {
 }
 
 fn safe_filename(name: str) -> str {
-    let out = "".clone()
+    // Byte-wise so a UTF-8 filename survives intact; only the
+    // quote and path separators are flattened. Control bytes
+    // were already rejected by validate_message.
+    let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= name.len() { break }
         let b = name.byte(i)
-        if b == 34 || b == 13 || b == 10 || b == 47 || b == 92 {
-            out.push("_")
+        if b == 34 || b == 47 || b == 92 {
+            buf.push_byte(95)
         } else {
-            out.push(name[i..i + 1])
+            buf.push_byte(b)
         }
         i = i + 1
     }
+    let out = buf.to_str() ?? ""
     if out.is_empty() { "attachment".clone() } else { out }
 }
 
-pub fn validate_message(msg: Message) -> Result<bool, str> {
-    if !is_valid_address(msg.from.email) {
-        return .Err("invalid From address: ${msg.from.email}")
+
+// Tab, CR and LF are fine in a body; NUL and other C0 controls
+// (and DEL) are not.
+fn has_body_ctl(body: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { return true }
+        i = i + 1
     }
+    false
+}
+
+fn validate_address_field(a: Address, label: str) -> Result<bool, str> {
+    if has_ctl(a.name) {
+        return .Err("${label} name contains a control character")
+    }
+    if !is_valid_address(a.email) {
+        return .Err("invalid ${label} address: ${a.email}")
+    }
+    .Ok(true)
+}
+
+fn is_reserved_header(name: str) -> bool {
+    let n = lower(name)
+    n == "from" || n == "to" || n == "cc" || n == "bcc"
+        || n == "reply-to" || n == "subject" || n == "date"
+        || n == "message-id" || n == "mime-version"
+        || n == "content-type" || n == "content-transfer-encoding"
+        || n == "content-disposition" || n == "content-id"
+        || n == "dkim-signature" || n == "return-path"
+        || n == "received" || n == "authentication-results"
+}
+
+// Every field that lands in a header line or an envelope command
+// is checked here: From, To, Cc, Bcc and Reply-To (display name
+// and address), Subject, Date, Message-ID, custom headers,
+// attachment filename/type/Content-ID, and the MIME boundary.
+// CR, LF, NUL and other control bytes are rejected outright,
+// never stripped or escaped into a second header.
+pub fn validate_message(msg: Message) -> Result<bool, str> {
+    let from_ok = validate_address_field(msg.from, "From")
+    if from_ok is .Err(m) { return .Err(m.clone()) }
     if msg.to.is_empty() && msg.cc.is_empty() && msg.bcc.is_empty() {
         return .Err("message has no recipients")
     }
-    for a in msg.to { if !is_valid_address(a.email) { return .Err("invalid To address: ${a.email}") } }
-    for a in msg.cc { if !is_valid_address(a.email) { return .Err("invalid Cc address: ${a.email}") } }
-    for a in msg.bcc { if !is_valid_address(a.email) { return .Err("invalid Bcc address: ${a.email}") } }
-    if !msg.reply_to.email.is_empty() && !is_valid_address(msg.reply_to.email) {
-        return .Err("invalid Reply-To address: ${msg.reply_to.email}")
+    if msg.to.len() + msg.cc.len() + msg.bcc.len() > MAX_RECIPIENTS {
+        return .Err("message exceeds ${MAX_RECIPIENTS} recipient budget")
     }
-    if has_crlf(msg.subject) { return .Err("subject contains a newline") }
-    if has_crlf(msg.from.name) { return .Err("From name contains a newline") }
+    let total = msg.subject.len() + msg.text.len() + msg.html.len()
+    for att in msg.attachments { total = total + att.data.len() }
+    if total > MAX_MESSAGE_BYTES {
+        return .Err("message exceeds ${MAX_MESSAGE_BYTES} byte budget")
+    }
+    for a in msg.to {
+        let ok = validate_address_field(a, "To")
+        if ok is .Err(m) { return .Err(m.clone()) }
+    }
+    for a in msg.cc {
+        let ok = validate_address_field(a, "Cc")
+        if ok is .Err(m) { return .Err(m.clone()) }
+    }
+    for a in msg.bcc {
+        let ok = validate_address_field(a, "Bcc")
+        if ok is .Err(m) { return .Err(m.clone()) }
+    }
+    if msg.reply_to.email.is_empty() {
+        if !msg.reply_to.name.is_empty() {
+            return .Err("Reply-To name set without an address")
+        }
+    } else {
+        let ok = validate_address_field(msg.reply_to, "Reply-To")
+        if ok is .Err(m) { return .Err(m.clone()) }
+    }
+    if has_ctl(msg.subject) {
+        return .Err("subject contains a control character")
+    }
+    if has_body_ctl(msg.text) || has_body_ctl(msg.html) {
+        return .Err("message body contains a control character")
+    }
+    if !msg.date.is_empty() {
+        if has_ctl(msg.date) || !is_ascii(msg.date) || msg.date.len() > 128
+            || msg.date != msg.date.trim() {
+            return .Err("invalid Date header value")
+        }
+    }
+    if !msg.message_id.is_empty() {
+        let id = msg.message_id
+        if has_ctl(id) || !is_ascii(id) || id.len() < 3 || id.len() > 255
+            || !id.starts_with("<") || !id.ends_with(">")
+            || id.contains(" ") || id.contains("\t") {
+            return .Err("invalid Message-ID header value")
+        }
+        let inner = id[1..id.len() - 1].clone()
+        if inner.contains("<") || inner.contains(">") {
+            return .Err("invalid Message-ID header value")
+        }
+    }
+    if !msg.boundary.is_empty() {
+        if has_ctl(msg.boundary) || msg.boundary.len() > 60
+            || msg.boundary.contains("\"") || msg.boundary.contains(";")
+            || msg.boundary.contains(" ") || !is_ascii(msg.boundary) {
+            return .Err("invalid MIME boundary")
+        }
+    }
     for h in msg.headers {
-        if has_crlf(h.0) || has_crlf(h.1) || h.0.contains(":") || h.0.is_empty() {
-            return .Err("invalid custom header: ${h.0}")
+        if !is_token(h.0) || h.0.len() > 64 {
+            return .Err("invalid custom header name: ${h.0}")
+        }
+        if is_reserved_header(h.0) {
+            return .Err("custom header may not override ${h.0}")
+        }
+        if has_ctl(h.1) {
+            return .Err("custom header ${h.0} value contains a control character")
         }
     }
     for att in msg.attachments {
-        if has_crlf(att.filename) || has_crlf(att.content_type) {
-            return .Err("attachment header contains a newline")
+        if has_ctl(att.filename) {
+            return .Err("attachment filename contains a control character")
         }
-        if has_crlf(att.content_id) || att.content_id.contains("<") || att.content_id.contains(">") || att.content_id.contains(" ") {
+        if !att.content_type.is_empty() {
+            let parts = att.content_type.split("/")
+            if parts.len() != 2 || !is_token(parts[0]) || !is_token(parts[1]) {
+                return .Err("invalid attachment Content-Type: ${att.content_type}")
+            }
+        }
+        if !att.content_id.is_empty()
+            && (has_ctl(att.content_id) || att.content_id.contains("<")
+                || att.content_id.contains(">") || att.content_id.contains(" ")
+                || att.content_id.contains("\t") || att.content_id.contains("\"")) {
             return .Err("invalid attachment Content-ID: ${att.content_id}")
         }
+    }
+    .Ok(true)
+}
+
+// Config fields that reach a command line, a TLS handshake or a
+// timeout are checked before any socket opens. Timeouts must be
+// 1..600000 ms: zero never means "wait forever".
+pub fn validate_config(config: Config) -> Result<bool, str> {
+    let tls_mode = lower(config.tls)
+    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
+        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
+    }
+    let auth_mode = lower(config.auth)
+    if auth_mode != "auto" && auth_mode != "plain" && auth_mode != "login"
+        && auth_mode != "cram-md5" && auth_mode != "xoauth2"
+        && auth_mode != "oauthbearer" && auth_mode != "none" && !auth_mode.is_empty() {
+        return .Err("unknown auth mode: ${config.auth} (use auto, plain, login, cram-md5, xoauth2, oauthbearer or none)")
+    }
+    if config.host.is_empty() || has_ctl(config.host)
+        || config.host.contains(" ") || config.host.contains("\t") {
+        return .Err("invalid host: ${config.host}")
+    }
+    if config.port == 0 || config.port > 65535 {
+        return .Err("invalid port: ${config.port}")
+    }
+    if config.helo.is_empty() || has_ctl(config.helo)
+        || config.helo.contains(" ") || config.helo.contains("\t")
+        || config.helo.contains("<") || config.helo.contains(">") {
+        return .Err("invalid helo name: ${config.helo}")
+    }
+    if !timeout_ms_ok(config.connect_timeout_ms) {
+        return .Err("connect_timeout_ms must be between 1 and 600000")
+    }
+    if !timeout_ms_ok(config.read_timeout_ms) {
+        return .Err("read_timeout_ms must be between 1 and 600000")
+    }
+    if !timeout_ms_ok(config.write_timeout_ms) {
+        return .Err("write_timeout_ms must be between 1 and 600000")
+    }
+    if has_ctl(config.username) || has_ctl(config.oauth_token) {
+        return .Err("username or oauth_token contains a control character")
+    }
+    if config.password.contains("\u{0}") {
+        return .Err("password contains a NUL byte")
+    }
+    if has_ctl(config.tls_server_name) || config.tls_server_name.contains(" ") {
+        return .Err("invalid TLS server name")
+    }
+    if has_ctl(config.dkim_domain) || config.dkim_domain.contains(" ")
+        || config.dkim_domain.contains(";") {
+        return .Err("invalid DKIM domain")
+    }
+    if has_ctl(config.dkim_selector) || config.dkim_selector.contains(" ")
+        || config.dkim_selector.contains(";") {
+        return .Err("invalid DKIM selector")
     }
     .Ok(true)
 }
@@ -607,6 +871,9 @@ pub struct Reply {
 
 // Parse one complete reply, single- or multi-line ("250-..." / "250 ...").
 pub fn parse_reply(raw: str) -> Result<Reply, str> {
+    if raw.len() > MAX_SMTP_REPLY_BYTES {
+        return .Err("SMTP reply exceeds ${MAX_SMTP_REPLY_BYTES} byte budget")
+    }
     let lines = Vec.new<str>()
     for line in to_crlf(raw).split("\r\n") {
         if !line.is_empty() { lines.push(line.clone()) }
@@ -640,38 +907,190 @@ pub fn reply_complete(buf: str) -> bool {
     }
 }
 
-// EHLO extension names, upper-cased, e.g. ["STARTTLS", "AUTH LOGIN PLAIN"].
+// EHLO extension lines, normalized: upper-cased, tabs and runs
+// of spaces collapsed, and the legacy "AUTH=PLAIN" spelling
+// rewritten to "AUTH PLAIN". The first reply line is normally
+// the server's greeting domain and is skipped, unless it itself
+// names a known extension (some servers put STARTTLS there),
+// in which case it is kept. Example result:
+// ["STARTTLS", "AUTH LOGIN PLAIN", "SIZE 10485760", "8BITMIME"].
 pub fn capabilities(reply: Reply) -> Vec<str> {
     let caps = Vec.new<str>()
     let i: u64 = 0
     for line in reply.lines {
-        if i > 0 && line.len() > 4 { caps.push(upper(line[4..line.len()].trim())) }
+        if line.len() > 4 {
+            let text = upper(line[4..line.len()].trim())
+            let normalized = normalize_capability(text)
+            if !normalized.is_empty() && (i > 0 || is_known_extension(normalized)) {
+                caps.push(normalized)
+            }
+        }
         i = i + 1
     }
     caps
 }
 
+fn normalize_capability(text: str) -> str {
+    let words = split_ws(text)
+    if words.is_empty() { return "".clone() }
+    if words[0].starts_with("AUTH=") {
+        let first = words[0][5..words[0].len()].clone()
+        let rest = Vec.new<str>()
+        rest.push("AUTH".clone())
+        if !first.is_empty() { rest.push(first) }
+        let j: u64 = 1
+        loop {
+            if j >= words.len() { break }
+            rest.push(words[j].clone())
+            j = j + 1
+        }
+        return std.text.join(rest, " ")
+    }
+    std.text.join(words, " ")
+}
+
+fn is_known_extension(cap: str) -> bool {
+    let words = split_ws(cap)
+    if words.is_empty() { return false }
+    let name = words[0]
+    name == "STARTTLS" || name == "AUTH" || name == "SIZE"
+        || name == "8BITMIME" || name == "ENHANCEDSTATUSCODES"
+        || name == "PIPELINING" || name == "CHUNKING"
+        || name == "SMTPUTF8" || name == "DSN" || name == "BINARYMIME"
+}
+
 pub fn has_capability(caps: Vec<str>, name: str) -> bool {
     let want = upper(name)
     for c in caps {
-        if c == want || c.starts_with("${want} ") { return true }
+        let normalized = normalize_capability(upper(c.trim()))
+        if normalized == want || normalized.starts_with("${want} ") { return true }
     }
     false
 }
 
+// Every AUTH mechanism advertised, across all AUTH lines,
+// upper-cased and de-duplicated.
 pub fn auth_mechanisms(caps: Vec<str>) -> Vec<str> {
+    let mechs = Vec.new<str>()
     for c in caps {
-        if c.starts_with("AUTH ") {
-            return c[5..c.len()].clone().split(" ")
+        let normalized = normalize_capability(upper(c.trim()))
+        if normalized.starts_with("AUTH ") {
+            for mech in split_ws(normalized[5..normalized.len()].clone()) {
+                if !mechs.contains(mech) { mechs.push(mech.clone()) }
+            }
         }
     }
-    []
+    mechs
+}
+
+// Parsed EHLO extensions the client enforces. size_limit is the
+// advertised SIZE maximum in octets; size_advertised says a SIZE
+// line was present at all (SIZE 0 means no fixed maximum).
+pub struct SmtpCapabilities {
+    starttls: bool = false,
+    auth_mechanisms: Vec<str> = [],
+    size_advertised: bool = false,
+    size_limit: u64 = 0,
+    eight_bit_mime: bool = false,
+    enhanced_status_codes: bool = false,
+    pipelining: bool = false,
+    raw: Vec<str> = [],
+}
+
+// Parse normalized capability lines. A SIZE line whose value is
+// not a plain non-negative integer is an error, never silently
+// read as "unlimited".
+pub fn smtp_capabilities(caps: Vec<str>) -> Result<SmtpCapabilities, str> {
+    let parsed = SmtpCapabilities { raw: caps.clone() }
+    parsed.auth_mechanisms = auth_mechanisms(caps)
+    for c in caps {
+        let normalized = normalize_capability(upper(c.trim()))
+        let words = split_ws(normalized)
+        if words.is_empty() { continue }
+        if words[0] == "STARTTLS" { parsed.starttls = true }
+        if words[0] == "8BITMIME" { parsed.eight_bit_mime = true }
+        if words[0] == "ENHANCEDSTATUSCODES" { parsed.enhanced_status_codes = true }
+        if words[0] == "PIPELINING" { parsed.pipelining = true }
+        if words[0] == "SIZE" {
+            parsed.size_advertised = true
+            if words.len() != 2 {
+                return .Err("malformed SIZE capability: ${c}")
+            }
+            let digits = words[1]
+            let i: u64 = 0
+            loop {
+                if i >= digits.len() { break }
+                let b = digits.byte(i)
+                if b < 48 || b > 57 {
+                    return .Err("malformed SIZE capability: ${c}")
+                }
+                i = i + 1
+            }
+            parsed.size_limit = try { std.num.parse_u64(digits)? } catch {
+                _ => return .Err("malformed SIZE capability: ${c}")
+            }
+        }
+    }
+    .Ok(parsed)
+}
+
+pub fn parse_capabilities(reply: Reply) -> Result<SmtpCapabilities, str> {
+    smtp_capabilities(capabilities(reply))
+}
+
+// True when the wire message carries any byte above 127, so
+// sending it needs the 8BITMIME extension.
+pub fn mime_needs_8bitmime(mime: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= mime.len() { break }
+        if mime.byte(i) >= 128 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Enforce the advertised SIZE limit and 8BITMIME requirement
+// against a built message, before MAIL FROM is sent.
+pub fn check_smtp_limits(caps: Vec<str>, mime: str) -> Result<bool, str> {
+    let parsed = match smtp_capabilities(caps) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if parsed.size_advertised && parsed.size_limit > 0 && mime.len() > parsed.size_limit {
+        return .Err("message of ${mime.len()} bytes exceeds the server SIZE limit of ${parsed.size_limit}")
+    }
+    if mime_needs_8bitmime(mime) && !parsed.eight_bit_mime {
+        return .Err("message contains 8-bit data but the server does not offer 8BITMIME")
+    }
+    .Ok(true)
 }
 
 pub fn ehlo_cmd(helo: str) -> str { "EHLO ${helo}\r\n" }
 pub fn helo_cmd(helo: str) -> str { "HELO ${helo}\r\n" }
 pub fn starttls_cmd() -> str { "STARTTLS\r\n" }
 pub fn mail_from_cmd(email: str) -> str { "MAIL FROM:<${email}>\r\n" }
+
+// MAIL FROM with the extension parameters the server advertised:
+// SIZE=<octets> when SIZE was offered, BODY=8BITMIME when the
+// message carries 8-bit data and 8BITMIME was offered. Callers
+// run check_smtp_limits first, so an over-limit or undeclared
+// 8-bit message never reaches this builder.
+pub fn mail_from_cmd_for(email: str, caps: Vec<str>, mime: str) -> str {
+    let parsed = match smtp_capabilities(caps) {
+        .Ok(v) => v,
+        .Err(_) => SmtpCapabilities {},
+    }
+    let out = "MAIL FROM:<${email}>".clone()
+    if parsed.size_advertised {
+        out.push(" SIZE=${mime.len()}")
+    }
+    if parsed.eight_bit_mime && mime_needs_8bitmime(mime) {
+        out.push(" BODY=8BITMIME")
+    }
+    out.push("\r\n")
+    out
+}
 pub fn rcpt_cmd(email: str) -> str { "RCPT TO:<${email}>\r\n" }
 pub fn data_cmd() -> str { "DATA\r\n" }
 pub fn quit_cmd() -> str { "QUIT\r\n" }
@@ -749,7 +1168,10 @@ pub fn choose_auth_token(want: str, offered: Vec<str>, has_token: bool) -> Resul
     if w == "none" { return .Ok("none") }
     if w == "plain" || w == "login" || w == "cram-md5" || w == "xoauth2" || w == "oauthbearer" {
         let mech = upper(w)
-        if offered.is_empty() || offered.contains(mech) { return .Ok(w) }
+        // Enforced against the EHLO advertisement: a mechanism
+        // the server did not offer is never attempted, and an
+        // empty advertisement offers nothing.
+        if offered.contains(mech) { return .Ok(w) }
         return .Err("server does not offer AUTH ${mech}")
     }
     if w != "auto" && !w.is_empty() {
@@ -760,7 +1182,6 @@ pub fn choose_auth_token(want: str, offered: Vec<str>, has_token: bool) -> Resul
     if offered.contains("PLAIN") { return .Ok("plain") }
     if offered.contains("LOGIN") { return .Ok("login") }
     if offered.contains("CRAM-MD5") { return .Ok("cram-md5") }
-    if offered.is_empty() { return .Ok("login") }
     .Err("no supported AUTH mechanism offered")
 }
 
@@ -794,6 +1215,12 @@ pub fn run_mock(config: Config, msg: Message, replies: Vec<str>) -> Result<Vec<s
 // QUIT at the end. This is the dialogue smtp_send repeats on a
 // live session.
 pub fn run_mock_many(config: Config, msgs: Vec<Message>, replies: Vec<str>) -> Result<Vec<str>, str> {
+    let config_ok = validate_config(config)
+    if config_ok is .Err(m) { return .Err(m.clone()) }
+    for msg in msgs {
+        let msg_ok = validate_message(msg)
+        if msg_ok is .Err(m) { return .Err(m.clone()) }
+    }
     let sent = Vec.new<str>()
     let mock = Mock { replies: replies.clone(), idx: 0 }
     let greeting = mock_next(mut mock)
@@ -920,7 +1347,12 @@ pub fn run_mock_many(config: Config, msgs: Vec<Message>, replies: Vec<str>) -> R
             if okr is .Err(m) { return .Err(m.clone()) }
         }
         msg_index = msg_index + 1
-        sent.push(mail_from_cmd(msg.from.email))
+        let mime = prepare_mime(config, msg, 0, false)
+        if mime is .Err(m) { return .Err(m.clone()) }
+        let payload = match mime { .Ok(v) => v, .Err(_) => "".clone() }
+        let limits_ok = check_smtp_limits(caps, payload)
+        if limits_ok is .Err(m) { return .Err(m.clone()) }
+        sent.push(mail_from_cmd_for(msg.from.email, caps, payload))
         let mf = mock_next(mut mock)
         if mf is .Err(m) { return .Err(m.clone()) }
         let mf_r = match mf { .Ok(v) => v, .Err(_) => Reply {} }
@@ -944,9 +1376,6 @@ pub fn run_mock_many(config: Config, msgs: Vec<Message>, replies: Vec<str>) -> R
         let ok10 = expect(dr_r, 354, "DATA")
         if ok10 is .Err(m) { return .Err(m.clone()) }
 
-        let mime = prepare_mime(config, msg, 0, false)
-        if mime is .Err(m) { return .Err(m.clone()) }
-        let payload = match mime { .Ok(v) => v, .Err(_) => "".clone() }
         sent.push("${dot_stuff(payload)}\r\n.\r\n")
         let fin = mock_next(mut mock)
         if fin is .Err(m) { return .Err(m.clone()) }
@@ -969,6 +1398,8 @@ pub linear enum Transport {
 pub linear struct Conn {
     transport: Transport,
     buffer: str = "",
+    read_timeout_ms: u64 = 30000,
+    write_timeout_ms: u64 = 30000,
 }
 
 fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
@@ -987,19 +1418,47 @@ fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sy
     }
 }
 
-fn seed32(seed: str) -> [u8; 32] {
-    let digest: Vec<u8> = []
-    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
-    [
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
-        digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22], digest[23],
-        digest[24], digest[25], digest[26], digest[27], digest[28], digest[29], digest[30], digest[31],
-    ]
+// Validate entropy destined for the TLS handshake seed: exactly
+// 32 bytes, and not a degenerate repeated byte. Anything else is
+// refused; there is no fallback seed.
+fn tls_seed_from_entropy(entropy: Vec<u8>) -> Result<[u8; 32], str> {
+    if entropy.len() != 32 {
+        return .Err("TLS seed entropy must be exactly 32 bytes, got ${entropy.len()}")
+    }
+    let all_same = true
+    let i: u64 = 1
+    loop {
+        if i >= 32 { break }
+        if entropy[i] != entropy[0] { all_same = false }
+        i = i + 1
+    }
+    if all_same {
+        return .Err("TLS seed entropy looks degenerate")
+    }
+    .Ok([
+        entropy[0], entropy[1], entropy[2], entropy[3], entropy[4], entropy[5], entropy[6], entropy[7],
+        entropy[8], entropy[9], entropy[10], entropy[11], entropy[12], entropy[13], entropy[14], entropy[15],
+        entropy[16], entropy[17], entropy[18], entropy[19], entropy[20], entropy[21], entropy[22], entropy[23],
+        entropy[24], entropy[25], entropy[26], entropy[27], entropy[28], entropy[29], entropy[30], entropy[31],
+    ])
+}
+
+// The TLS handshake seed comes from the operating system's
+// random source, fresh for every connection. If that source
+// fails or returns the wrong shape, the connection is refused:
+// no time-, host- or counter-derived seed is ever substituted.
+fn os_tls_seed() -> Result<[u8; 32], str> needs { std.sys.Random } {
+    let entropy: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
+        _ => return .Err("cannot obtain OS entropy for the TLS handshake")
+    }
+    let seed = tls_seed_from_entropy(entropy)
+    let wipe = std.bytes.Bytes.from_vec(move entropy)
+    wipe.zeroize()
+    seed
 }
 
 fn upgrade_tls(config: Config, move fd: std.os.Fd) -> Result<Transport, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
     let roots: tls.TrustStore = if config.tls_root_pem.is_empty() {
         match try tls.TrustStore.system() {
@@ -1021,21 +1480,36 @@ fn upgrade_tls(config: Config, move fd: std.os.Fd) -> Result<Transport, str>
         .Ok(name) => name,
         .Err(_) => { std.os.close_quiet(move fd); return .Err("invalid TLS server name") },
     }
+    let seed = match os_tls_seed() {
+        .Ok(v) => v,
+        .Err(m) => { std.os.close_quiet(move fd); return .Err(m.clone()) },
+    }
     let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
-    if !nb { std.os.close_quiet(move fd); return .Err("cannot set socket nonblocking for TLS") }
+    if !nb {
+        std.mem.volatile_zero(mut seed)
+        std.os.close_quiet(move fd)
+        return .Err("cannot set socket nonblocking for TLS")
+    }
     let cfg = tls.ClientConfig { server_name, roots, alpn: [] }
     let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
-    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd, seed32("mail:${config.host}:${now.ns}"), now) {
+    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
         .Ok(h) => h,
-        .Err(e) => return .Err("cannot start TLS handshake: ${e}"),
+        .Err(e) => {
+            std.mem.volatile_zero(mut seed)
+            return .Err("cannot start TLS handshake: ${e}")
+        },
     }
-    let budget: u64 = 15000
+    std.mem.volatile_zero(mut seed)
+    let budget = if timeout_ms_ok(config.read_timeout_ms) { config.read_timeout_ms } else { 30000 }
     loop (cur: tls.io.Handshake = hs, left: u64 = budget) {
         match try cur.advance() {
             .Err(e) => return .Err("TLS handshake failed: ${e}"),
             .Ok(.Open { stream }) => return .Ok(.Tls(stream)),
             .Ok(.Waiting { hs: waiting }) => {
-                if left == 0 { waiting.close(); return .Err("TLS handshake timed out") }
+                if left == 0 {
+                    waiting.close()
+                    return .Err("TLS handshake timed out after ${budget} ms")
+                }
                 std.sys.Clock.sleep(std.time.millis(1))
                 continue(waiting, left - 1)
             }
@@ -1043,50 +1517,118 @@ fn upgrade_tls(config: Config, move fd: std.os.Fd) -> Result<Transport, str>
     }
 }
 
-fn conn_write(move conn: Conn, data: str) -> (Conn, bool)
+// Write all of data, waiting at most write_timeout_ms without
+// progress. Plain sockets are non-blocking, so a peer that stops
+// reading surfaces as a timeout error instead of hanging.
+fn conn_write(move conn: Conn, data: str) -> (Conn, Result<bool, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    let Conn { transport, buffer } = move conn
+    let Conn { transport, buffer, read_timeout_ms, write_timeout_ms } = move conn
+    let budget = if timeout_ms_ok(write_timeout_ms) { write_timeout_ms } else { 30000 }
     match move transport {
         .Plain(fd) => {
-            let ok: bool = try { std.os.write_all(fd, std.bytes.of_str(data))?; true } catch { _ => false }
-            (Conn { transport: .Plain(fd), buffer }, ok)
+            let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(data))
+            let offset: u64 = 0
+            let left = budget
+            loop {
+                if offset >= bytes.len() {
+                    return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Ok(true))
+                }
+                let sent: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.send_from(fd, bytes, offset)?)
+                } catch { e => .Err(e) }
+                match sent {
+                    .Ok(n) => {
+                        if n == 0 {
+                            return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("connection closed while writing"))
+                        }
+                        offset = offset + n
+                        left = budget
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            if left == 0 {
+                                return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("write timed out after ${budget} ms without progress"))
+                            }
+                            std.sys.Clock.sleep(std.time.millis(1))
+                            left = left - 1
+                        } else {
+                            return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("write failed"))
+                        }
+                    }
+                }
+            }
         }
         .Tls(stream) => {
             let bytes = std.bytes.of_str(data)
-            let budget: u64 = 30000
+            let offset: u64 = 0
             loop (cur: tls.io.Stream = stream, left: u64 = budget) {
-                let (next, flow) = cur.write(bytes)
+                if offset >= bytes.len() {
+                    return (Conn { transport: .Tls(cur), buffer, read_timeout_ms, write_timeout_ms }, .Ok(true))
+                }
+                let (next, flow) = cur.write(bytes.slice(offset, bytes.len()))
                 match flow {
-                    .Moved { .. } => return (Conn { transport: .Tls(next), buffer }, true),
+                    .Moved { n } => {
+                        if n == 0 {
+                            return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("connection closed while writing"))
+                        }
+                        offset = offset + n
+                        continue(next, budget)
+                    }
                     .Blocked => {
-                        if left == 0 { return (Conn { transport: .Tls(next), buffer }, false) }
+                        if left == 0 {
+                            return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("write timed out after ${budget} ms without progress"))
+                        }
                         std.sys.Clock.sleep(std.time.millis(1))
                         continue(next, left - 1)
                     }
-                    .Ended => return (Conn { transport: .Tls(next), buffer }, false),
-                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer }, false),
+                    .Ended => return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("connection closed while writing")),
+                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("write failed")),
                 }
             }
         }
     }
 }
 
-fn conn_read_more(move conn: Conn) -> (Conn, bool)
+// Read one chunk into the buffer, waiting at most
+// read_timeout_ms for it to arrive.
+fn conn_read_more(move conn: Conn) -> (Conn, Result<bool, str>)
     needs { std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    let Conn { transport, buffer } = move conn
+    let Conn { transport, buffer, read_timeout_ms, write_timeout_ms } = move conn
+    let budget = if timeout_ms_ok(read_timeout_ms) { read_timeout_ms } else { 30000 }
     match move transport {
         .Plain(fd) => {
-            let chunk = std.bytes.Bytes.with_capacity(16384)
-            let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
-            if n == 0 { return (Conn { transport: .Plain(fd), buffer }, false) }
-            let text = std.bytes.to_str(chunk.into_vec()) ?? ""
-            buffer.push(text)
-            (Conn { transport: .Plain(fd), buffer }, true)
+            let left = budget
+            loop {
+                let chunk = std.bytes.Bytes.with_capacity(16384)
+                let got: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv(fd, mut chunk)?)
+                } catch { e => .Err(e) }
+                match got {
+                    .Ok(n) => {
+                        if n == 0 {
+                            return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("connection closed while reading"))
+                        }
+                        let text = std.bytes.to_str(chunk.into_vec()) ?? ""
+                        buffer.push(text)
+                        return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Ok(true))
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            if left == 0 {
+                                return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("read timed out after ${budget} ms"))
+                            }
+                            std.sys.Clock.sleep(std.time.millis(1))
+                            left = left - 1
+                        } else {
+                            return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, .Err("read failed"))
+                        }
+                    }
+                }
+            }
         }
         .Tls(stream) => {
-            let budget: u64 = 30000
             loop (cur: tls.io.Stream = stream, left: u64 = budget) {
                 let plain = std.bytes.Bytes.with_capacity(16384)
                 let (next, flow) = cur.read(mut plain)
@@ -1094,15 +1636,17 @@ fn conn_read_more(move conn: Conn) -> (Conn, bool)
                     .Moved { .. } => {
                         let text = std.bytes.to_str(plain.into_vec()) ?? ""
                         buffer.push(text)
-                        return (Conn { transport: .Tls(next), buffer }, true)
+                        return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Ok(true))
                     }
                     .Blocked => {
-                        if left == 0 { return (Conn { transport: .Tls(next), buffer }, false) }
+                        if left == 0 {
+                            return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("read timed out after ${budget} ms"))
+                        }
                         std.sys.Clock.sleep(std.time.millis(1))
                         continue(next, left - 1)
                     }
-                    .Ended => return (Conn { transport: .Tls(next), buffer }, false),
-                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer }, false),
+                    .Ended => return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("connection closed while reading")),
+                    .Failed { .. } => return (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, .Err("read failed")),
                 }
             }
         }
@@ -1112,19 +1656,19 @@ fn conn_read_more(move conn: Conn) -> (Conn, bool)
 // One non-blocking read attempt for IMAP IDLE polling.
 // Returns 1 when bytes arrived, 0 when nothing is ready yet
 // (or the peer closed; the caller's deadline bounds that case).
-// Plain sockets must be set non-blocking first.
+// Plain sockets are non-blocking from connect onwards.
 fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
     needs { std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    let Conn { transport, buffer } = move conn
+    let Conn { transport, buffer, read_timeout_ms, write_timeout_ms } = move conn
     match move transport {
         .Plain(fd) => {
             let chunk = std.bytes.Bytes.with_capacity(16384)
             let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
-            if n == 0 { return (Conn { transport: .Plain(fd), buffer }, 0) }
+            if n == 0 { return (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, 0) }
             let text = std.bytes.to_str(chunk.into_vec()) ?? ""
             buffer.push(text)
-            (Conn { transport: .Plain(fd), buffer }, 1)
+            (Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }, 1)
         }
         .Tls(stream) => {
             let plain = std.bytes.Bytes.with_capacity(16384)
@@ -1133,9 +1677,9 @@ fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
                 .Moved { .. } => {
                     let text = std.bytes.to_str(plain.into_vec()) ?? ""
                     buffer.push(text)
-                    (Conn { transport: .Tls(next), buffer }, 1)
+                    (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, 1)
                 }
-                _ => (Conn { transport: .Tls(next), buffer }, 0),
+                _ => (Conn { transport: .Tls(next), buffer, read_timeout_ms, write_timeout_ms }, 0),
             }
         }
     }
@@ -1144,13 +1688,13 @@ fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
 fn conn_set_nonblocking(move conn: Conn, on: bool) -> Conn
     needs { std.sys.Net }
 {
-    let Conn { transport, buffer } = move conn
+    let Conn { transport, buffer, read_timeout_ms, write_timeout_ms } = move conn
     match move transport {
         .Plain(fd) => {
             let _ok: bool = try { std.sys.Net.set_nonblocking(fd, on)?; true } catch { _ => false }
-            Conn { transport: .Plain(fd), buffer }
+            Conn { transport: .Plain(fd), buffer, read_timeout_ms, write_timeout_ms }
         }
-        .Tls(stream) => Conn { transport: .Tls(stream), buffer },
+        .Tls(stream) => Conn { transport: .Tls(stream), buffer, read_timeout_ms, write_timeout_ms },
     }
 }
 
@@ -1159,14 +1703,19 @@ fn conn_reply(move conn: Conn) -> (Conn, Result<Reply, str>)
 {
     let cur = move conn
     loop {
+        if cur.buffer.len() > MAX_SMTP_REPLY_BYTES {
+            return (cur, .Err("SMTP reply exceeds ${MAX_SMTP_REPLY_BYTES} byte budget"))
+        }
         if reply_complete(cur.buffer) {
             let raw = cur.buffer.clone()
             cur.buffer = "".clone()
             return (cur, parse_reply(raw))
         }
-        let (next, ok) = conn_read_more(move cur)
+        let (next, got) = conn_read_more(move cur)
         cur = next
-        if !ok { return (cur, .Err("connection closed while reading SMTP reply")) }
+        if got is .Err(m) {
+            return (cur, .Err("${m} while reading SMTP reply"))
+        }
     }
 }
 
@@ -1179,13 +1728,30 @@ fn conn_close(move conn: Conn) needs { std.os.Libc, std.sys.Net, tls.Tls } {
 }
 
 
-fn dial(addrs: Vec<std.sys.SocketAddr>, idx: u64) -> Option<std.os.Fd>
+// Try each resolved address in turn, bounding every connect
+// attempt by timeout_ms. A connected socket is switched to
+// non-blocking so reads and writes run under their own
+// timeouts; a socket that cannot be switched is dropped.
+fn dial(addrs: Vec<std.sys.SocketAddr>, idx: u64, timeout_ms: u64) -> Option<std.os.Fd>
     needs { std.os.Libc, std.sys.Net }
 {
     if idx >= addrs.len() { return .None }
-    match try std.os.tcp_connect_addr(addrs[idx], .None) {
-        .Ok(fd) => .Some(move fd),
-        .Err(_) => dial(addrs, idx + 1),
+    let budget = if timeout_ms_ok(timeout_ms) { timeout_ms } else { 10000 }
+    let limit = std.os.Timespec {
+        sec: (budget / 1000).to_i64(),
+        nsec: ((budget % 1000) * 1000000).to_i64(),
+    }
+    match try std.os.tcp_connect_addr(addrs[idx], .Some(limit)) {
+        .Ok(fd) => {
+            let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+            if nb {
+                .Some(move fd)
+            } else {
+                std.os.close_quiet(move fd)
+                dial(addrs, idx + 1, timeout_ms)
+            }
+        }
+        .Err(_) => dial(addrs, idx + 1, timeout_ms),
     }
 }
 
@@ -1247,7 +1813,7 @@ fn smtp_command(move conn: Conn, command: str, what: str) -> (Conn, Result<Reply
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
     let (c1, wrote) = conn_write(move conn, command)
-    if !wrote { return (c1, .Err("write failed during ${what}")) }
+    if wrote is .Err(m) { return (c1, .Err("${m} during ${what}")) }
     conn_reply(move c1)
 }
 
@@ -1335,20 +1901,16 @@ fn smtp_auth(move conn: Conn, config: Config, caps: Vec<str>, secure: bool, tls_
 // Connect, EHLO, upgrade to TLS when configured, and authenticate.
 // The returned session can send any number of messages.
 pub fn smtp_connect(config: Config) -> Result<Smtp, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
+    let config_ok = validate_config(config)
+    if config_ok is .Err(m) { return .Err(m.clone()) }
     let tls_mode = lower(config.tls)
-    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
-        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
-    }
-    if has_crlf(config.helo) || config.helo.contains(" ") || config.helo.is_empty() {
-        return .Err("invalid helo name: ${config.helo}")
-    }
     let addrs = resolve_addrs(config.host, config.port)
     if addrs.is_empty() { return .Err("cannot resolve ${config.host}") }
-    let fd = match dial(addrs, 0) {
+    let fd = match dial(addrs, 0, config.connect_timeout_ms) {
         .Some(f) => f,
-        .None => return .Err("cannot connect to ${config.host}:${config.port}"),
+        .None => return .Err("cannot connect to ${config.host}:${config.port} within ${config.connect_timeout_ms} ms per address"),
     }
     let transport: Transport = if tls_mode == "implicit" {
         match upgrade_tls(config, move fd) {
@@ -1356,7 +1918,12 @@ pub fn smtp_connect(config: Config) -> Result<Smtp, str>
             .Err(m) => return .Err("implicit TLS failed for ${config.host}: ${m}"),
         }
     } else { .Plain(fd) }
-    let conn = Conn { transport, buffer: "".clone() }
+    let conn = Conn {
+        transport,
+        buffer: "".clone(),
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
+    }
     let secure = tls_mode == "implicit"
 
     let (c1, greeting) = conn_reply(move conn)
@@ -1390,6 +1957,10 @@ pub fn smtp_connect(config: Config) -> Result<Smtp, str>
         if st_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
         let st = match st_r { .Ok(v) => v, .Err(_) => Reply {} }
         if st.code != 220 { conn_close(move conn); return .Err("STARTTLS failed: ${st.code} ${st.text}") }
+        if !conn.buffer.is_empty() {
+            conn_close(move conn)
+            return .Err("server sent extra data before STARTTLS")
+        }
         let Conn { transport: plain_t, .. } = move conn
         let plain_fd = match move plain_t {
             .Plain(f) => f,
@@ -1399,7 +1970,12 @@ pub fn smtp_connect(config: Config) -> Result<Smtp, str>
             .Ok(t) => t,
             .Err(m) => return .Err("STARTTLS failed for ${config.host}: ${m}"),
         }
-        conn = Conn { transport: new_t, buffer: "".clone() }
+        conn = Conn {
+            transport: new_t,
+            buffer: "".clone(),
+            read_timeout_ms: config.read_timeout_ms,
+            write_timeout_ms: config.write_timeout_ms,
+        }
         secure = true
         let (c5, ehlo2_r) = smtp_command(move conn, ehlo_cmd(config.helo), "EHLO after STARTTLS")
         conn = c5
@@ -1444,6 +2020,8 @@ pub fn smtp_send(move session: Smtp, msg: Message) -> (Smtp, Result<str, str>)
         .Ok(v) => v,
         .Err(m) => return (session, .Err(m.clone())),
     }
+    let limits_ok = check_smtp_limits(session.capabilities, mime)
+    if limits_ok is .Err(m) { return (session, .Err(m.clone())) }
     let Smtp { conn, config, capabilities, secure, used, alive } = move session
     let cur = Smtp { conn, config, capabilities, secure, used, alive }
     if cur.used {
@@ -1456,7 +2034,7 @@ pub fn smtp_send(move session: Smtp, msg: Message) -> (Smtp, Result<str, str>)
         cur = Smtp { conn: c1, config: cfg0, capabilities: caps0, secure: sec0, used: true, alive: true }
     }
     let Smtp { conn: c2, config: cfg, capabilities: caps, secure: sec, .. } = move cur
-    let (c3, mf_r) = smtp_command(move c2, mail_from_cmd(msg.from.email), "MAIL FROM")
+    let (c3, mf_r) = smtp_command(move c2, mail_from_cmd_for(msg.from.email, caps, mime), "MAIL FROM")
     let mf = match mf_r {
         .Ok(v) => v,
         .Err(m) => return smtp_fail(Smtp { conn: c3, config: cfg, capabilities: caps, secure: sec, used: true, alive: true }, m.clone()),
@@ -1558,7 +2136,7 @@ pub fn smtp_close(move session: Smtp)
 
 // Send one message on a fresh connection.
 pub fn send(config: Config, msg: Message) -> Result<str, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
     let checked = validate_message(msg)
     if checked is .Err(m) { return .Err(m.clone()) }
@@ -1575,7 +2153,7 @@ pub fn send(config: Config, msg: Message) -> Result<str, str>
 // message, in order; a rejected message does not stop the rest.
 // Err is only for failing to connect or authenticate at all.
 pub fn send_many(config: Config, msgs: Vec<Message>) -> Result<Vec<Result<str, str>>, str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
     let session = match smtp_connect(config) {
         .Ok(v) => v,

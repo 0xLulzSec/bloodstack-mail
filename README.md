@@ -349,8 +349,10 @@ pair.
 
 ```bash
 blood check
-blood test    # 46 tests; the live tests are env-gated, see tests.blood
-blood run     # example: MIME output plus mock SMTP/IMAP dialogues
+blood test    # 60 tests, including deterministic SMTP/IMAP parser
+              # fuzz and reply/message budget caps (fuzz_tests.blood);
+              # the live tests are env-gated, see tests.blood
+cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues
 ```
 
 The live tests run against the local mock servers in `examples/`
@@ -373,6 +375,24 @@ MAIL_TEST_USER=ana@example.com MAIL_TEST_TOKEN=test-token \
 TLS modes take `--cert`/`--key` on the mocks and `IMAP_TEST_ROOT` /
 `MAIL_TEST_ROOT` (the CA PEM) plus `*_TEST_NAME` on the tests. The
 mocks are test fixtures, not part of the package.
+
+### Interop checks
+
+`python3 examples/interop_check.py` (Python standard library only,
+loopback only) cross-checks both directions:
+
+| Area | Fixture | Direction |
+| --- | --- | --- |
+| MIME build | Exact `build_mime` bytes for the example message | Blood builds, Python `email` parses text/html/attachment |
+| MIME headers | RFC 2047 subject, address, attachment base64 from Python `email` | Python builds, Blood decodes |
+| SMTP | Local stdlib SMTP server on loopback, plain mode | Python `smtplib` sends one message, Blood's live-send test sends another; both payloads parse with `email` |
+| IMAP | Local mock IMAP server in `examples/` | Python `imaplib` logs in, selects, searches, fetches; Blood's live IMAP test runs against a fresh instance |
+
+Limits: loopback plain-text fixtures and the local mocks only. TLS
+modes, real providers, and deliverability are not exercised by the
+interop harness; the env-gated live tests above cover TLS against
+the mocks. Test against your provider before relying on this in
+production.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
 language.

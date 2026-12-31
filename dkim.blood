@@ -955,10 +955,12 @@ fn dkim_default_headers(headers: Vec<RawHeader>) -> Vec<str> {
 // DKIM-Signature header prepended. The input is normalized to
 // CRLF first; sign after final MIME building, before sending.
 pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
-    if config.domain.is_empty() || has_crlf(config.domain) || config.domain.contains(" ") {
+    if config.domain.is_empty() || has_ctl(config.domain) || config.domain.contains(" ")
+        || config.domain.contains(";") || config.domain.contains("\t") {
         return .Err("invalid DKIM domain: ${config.domain}")
     }
-    if config.selector.is_empty() || has_crlf(config.selector) || config.selector.contains(" ") || config.selector.contains(";") {
+    if config.selector.is_empty() || has_ctl(config.selector) || config.selector.contains(" ")
+        || config.selector.contains(";") || config.selector.contains("\t") {
         return .Err("invalid DKIM selector: ${config.selector}")
     }
     if config.private_key.is_empty() {
@@ -984,6 +986,11 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         for n in config.headers { list.push(lower(n.trim())) }
         list
     }
+    for n in names {
+        if !is_token(n) {
+            return .Err("invalid DKIM signed header name: ${n}")
+        }
+    }
     if !names.contains("from") {
         return .Err("DKIM signed headers must include from")
     }
@@ -993,7 +1000,7 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
     let bh = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
     let sig = "DKIM-Signature: v=1; a=${algo}; c=${header_mode}/${body_mode}; d=${config.domain}; s=${config.selector};".clone()
     if !config.identity.is_empty() {
-        if has_crlf(config.identity) || config.identity.contains(";") {
+        if has_ctl(config.identity) || config.identity.contains(";") || config.identity.contains(" ") {
             return .Err("invalid DKIM identity: ${config.identity}")
         }
         sig.push(" i=${config.identity};")

@@ -2,11 +2,9 @@
 Package {
     name: "bloodstack_mail"
     version: "0.2.0"
-    toolchain: "0.0.28"
-    entry: "bloodstack_mail.main"
+    caps: [.Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Stdio]
     ffi: Ffi {}
-    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Env]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }

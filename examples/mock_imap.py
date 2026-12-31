@@ -191,8 +191,12 @@ class Session:
                     self.send(f"{tag} OK begin tls\r\n")
                     self.wrap_tls()
             elif verb == "LOGIN":
-                want = f'"{self.args.user}" "{self.args.password}"'
-                if rest == want:
+                # Accept quoted (this package) and atom/quoted mixes
+                # (Python imaplib sends the user as an atom).
+                fields = self.quoted(rest)
+                if len(fields) < 2:
+                    fields = [f.strip('"') for f in rest.split(" ")]
+                if fields[:2] == [self.args.user, self.args.password]:
                     self.send(f"{tag} OK login done\r\n")
                 else:
                     self.send(f"{tag} NO login failed\r\n")

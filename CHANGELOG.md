@@ -5,6 +5,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared the smallest true `caps` set (`[.Fs, .Net, .Random]`, covering
+  the `tls` dependency grants),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ### Added
 
 - IMAP client: LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and
