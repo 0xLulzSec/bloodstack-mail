@@ -18,6 +18,78 @@ pub const MAX_RECIPIENTS: u64 = 1000
 pub const MAX_ATTACHMENTS: u64 = 100
 pub const MAX_CUSTOM_HEADERS: u64 = 100
 pub const MAX_BATCH_MESSAGES: u64 = 1000
+// Aggregate MailBudget defaults/ceiling (wave6 M5): per-item caps
+// above stay, and a session/batch additionally charges wire-out,
+// wire-in and stored (rendered/held) bytes against finite limits.
+// No value means "unlimited": config validation rejects 0 and
+// anything above the ceiling.
+pub const DEFAULT_MAIL_WIRE_OUT_BUDGET: u64 = 268435456
+pub const DEFAULT_MAIL_WIRE_IN_BUDGET: u64 = 67108864
+pub const DEFAULT_MAIL_STORED_BUDGET: u64 = 67108864
+pub const MAX_MAIL_BUDGET_BYTES: u64 = 1073741824
+
+// One aggregate budget threaded through a send session/batch
+// (and, for wire_in/stored, an IMAP session). Counters only move
+// through mail_budget_charge, which checks before adding, so a
+// charge near the limit can never wrap past it.
+pub struct MailBudget {
+    wire_out_limit: u64 = 268435456,
+    wire_in_limit: u64 = 67108864,
+    stored_limit: u64 = 67108864,
+    wire_out_used: u64 = 0,
+    wire_in_used: u64 = 0,
+    stored_used: u64 = 0,
+}
+
+pub fn mail_budget_from_config(config: Config) -> MailBudget {
+    MailBudget {
+        wire_out_limit: config.budget_wire_out_bytes,
+        wire_in_limit: config.budget_wire_in_bytes,
+        stored_limit: config.budget_stored_bytes,
+    }
+}
+
+pub fn mail_budget_validate(budget: MailBudget) -> Result<bool, str> {
+    for limit in [budget.wire_out_limit, budget.wire_in_limit, budget.stored_limit] {
+        if limit == 0 || limit > MAX_MAIL_BUDGET_BYTES {
+            return .Err("config: mail budget limits must be between 1 and ${MAX_MAIL_BUDGET_BYTES} bytes (0 never means unlimited)")
+        }
+    }
+    .Ok(true)
+}
+
+// Charge amount against one counter ("wire_out", "wire_in" or
+// "stored") at a named stage, before the bytes are allocated or
+// sent. Overflow-safe: the check is amount > limit - used, never
+// used + amount. On refusal the budget is unchanged and the
+// error names stage, counter, limit, used and amount.
+pub fn mail_budget_charge(budget: MailBudget, counter: str, stage: str, amount: u64) -> Result<MailBudget, str> {
+    let limit = if counter == "wire_out" { budget.wire_out_limit }
+        else if counter == "wire_in" { budget.wire_in_limit }
+        else if counter == "stored" { budget.stored_limit }
+        else { return .Err("config: unknown mail budget counter: ${counter}") }
+    let used = if counter == "wire_out" { budget.wire_out_used }
+        else if counter == "wire_in" { budget.wire_in_used }
+        else { budget.stored_used }
+    if used > limit || amount > limit - used {
+        return .Err("budget: LimitExceeded(stage=${stage}, counter=${counter}, limit=${limit}, used=${used}, amount=${amount})")
+    }
+    let next = budget.clone()
+    if counter == "wire_out" { next.wire_out_used = used + amount }
+    else if counter == "wire_in" { next.wire_in_used = used + amount }
+    else { next.stored_used = used + amount }
+    .Ok(next)
+}
+
+pub fn mail_budget_remaining(budget: MailBudget, counter: str) -> u64 {
+    let limit = if counter == "wire_out" { budget.wire_out_limit }
+        else if counter == "wire_in" { budget.wire_in_limit }
+        else { budget.stored_limit }
+    let used = if counter == "wire_out" { budget.wire_out_used }
+        else if counter == "wire_in" { budget.wire_in_used }
+        else { budget.stored_used }
+    if used >= limit { 0 } else { limit - used }
+}
 
 pub struct Address {
     name: str = "",
@@ -99,6 +171,19 @@ pub struct Config {
     allow_password_fallback: bool = false,
     // "relaxed/relaxed" (default), "simple/simple", or a mix.
     dkim_canonicalization: str = "",
+    // Aggregate session/batch budget (MailBudget): total wire-out,
+    // wire-in (reply) and stored (rendered MIME) bytes for one
+    // session, so send_many cannot send 1000 near-cap messages.
+    // Each must be 1..MAX_MAIL_BUDGET_BYTES; 0 is rejected, never
+    // "unlimited". Exceeding wire_out/stored before DATA is a
+    // NotSent outcome (see SendOutcome), never a partial send.
+    budget_wire_out_bytes: u64 = 268435456,
+    budget_wire_in_bytes: u64 = 67108864,
+    budget_stored_bytes: u64 = 67108864,
+    // Acknowledge non-constant-time RSA DKIM signing (see
+    // DkimConfig.allow_nonconstant_time_rsa). Default false:
+    // rsa-sha256 signing is refused; ed25519 is recommended.
+    dkim_allow_nonconstant_time_rsa: bool = false,
 }
 
 pub fn address(email: str) -> Address { Address { email: email.clone() } }
@@ -292,7 +377,7 @@ fn config_secrets(config: Config) -> Vec<str> {
 // "<category>: " prefix so callers can branch without parsing
 // prose. This extracts the category ("unknown" if unprefixed).
 pub fn mail_error_category(message: str) -> str {
-    for cat in ["config", "protocol", "auth", "tls", "budget", "validation", "transport"] {
+    for cat in ["config", "protocol", "auth", "tls", "budget", "validation", "transport", "ambiguous"] {
         if message.starts_with("${cat}: ") { return cat.clone() }
     }
     "unknown".clone()
@@ -1339,22 +1424,79 @@ pub fn format_date_checked(unix_secs: i64) -> Result<str, str> {
 
 // ---------- MIME builder ----------
 
+// Full-message boundary scan (wave6 M4): a boundary candidate
+// must not occur anywhere it could be mistaken for, or forge, a
+// delimiter -- bodies, subject, addresses, custom headers,
+// attachment filename/type/Content-ID, and the base64 form of
+// attachment data (a caller boundary of plain alphanumerics can
+// occur there). Header-only occurrences cannot forge a part on
+// their own; refusing them anyway keeps one simple invariant:
+// the only boundary strings in the rendered MIME are delimiters.
+pub fn boundary_in_message(msg: Message, boundary: str) -> bool {
+    if boundary.is_empty() { return false }
+    if msg.text.contains(boundary) || msg.html.contains(boundary)
+        || msg.subject.contains(boundary) || msg.date.contains(boundary)
+        || msg.message_id.contains(boundary) {
+        return true
+    }
+    // Rendered forms can create the candidate where the raw field
+    // does not contain it: encoded-word headers, base64 bodies,
+    // safe_filename flattening ("/" -> "_"), the ASCII filename
+    // fallback (non-ASCII -> "_") and RFC 2231 percent-encoding
+    // (a non-ASCII byte becomes %XX, so "A9-alt" can appear from
+    // a raw filename that never contained it).
+    if encode_header(msg.subject).contains(boundary) { return true }
+    if !body_is_7bit(msg.text)
+        && base64_wrapped(std.bytes.of_str(msg.text)).contains(boundary) {
+        return true
+    }
+    if !body_is_7bit(msg.html)
+        && base64_wrapped(std.bytes.of_str(msg.html)).contains(boundary) {
+        return true
+    }
+    let addrs = Vec.new<Address>()
+    addrs.push(msg.from.clone())
+    addrs.push(msg.reply_to.clone())
+    for a in recipients(msg) { addrs.push(a.clone()) }
+    for a in addrs {
+        if a.name.contains(boundary) || a.email.contains(boundary)
+            || format_address(a).contains(boundary) { return true }
+    }
+    for h in msg.headers {
+        if h.0.contains(boundary) || h.1.contains(boundary)
+            || encode_header(h.1).contains(boundary) { return true }
+    }
+    for att in msg.attachments {
+        if att.filename.contains(boundary) || att.content_type.contains(boundary)
+            || att.content_id.contains(boundary)
+            || safe_filename(att.filename).contains(boundary)
+            || base64_wrapped(att.data).contains(boundary) {
+            return true
+        }
+        for param in filename_params(att.filename) {
+            if param.contains(boundary) { return true }
+        }
+    }
+    false
+}
+
 fn boundary_for(msg: Message, tag: str) -> str {
     if !msg.boundary.is_empty() { return "${msg.boundary}-${tag}" }
-    // The candidate is checked against the actual bodies: if the
-    // (predictable) boundary string occurs in text or html, the
-    // salt advances until it does not, so body content can never
-    // forge a MIME part delimiter. validate_message refuses the
-    // message if no candidate in 1000 attempts is clean, and a
-    // caller-supplied boundary that occurs in a body is refused
-    // outright there.
+    // Deterministic form, used by build_mime/prepare_mime (mocks,
+    // golden tests) and labelled as such: the send path replaces
+    // an empty boundary with OS entropy (prepare_mime_random)
+    // before building. The candidate is checked against the
+    // whole message; if it occurs anywhere, the salt advances
+    // until it does not, so content can never forge a delimiter.
+    // validate_message refuses if no candidate in 1000 attempts
+    // is clean, and a caller boundary that occurs is refused.
     let attempt: u64 = 0
     loop {
         let seed = "${msg.from.email}|${msg.subject}|${msg.text.len()}|${msg.html.len()}|${tag}|${attempt}"
         let digest: Vec<u8> = []
         for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
         let candidate = "=_bloodstack_mail_${std.enc.hex_str(digest.slice(0, 12))}_${tag}"
-        if !msg.text.contains(candidate) && !msg.html.contains(candidate) {
+        if !boundary_in_message(msg, candidate) {
             return candidate
         }
         attempt = attempt + 1
@@ -1365,17 +1507,65 @@ fn boundary_for(msg: Message, tag: str) -> str {
 fn boundary_collides(msg: Message) -> bool {
     if !msg.boundary.is_empty() {
         for tag in ["alt", "mixed"] {
-            let b = "${msg.boundary}-${tag}"
-            if msg.text.contains(b) || msg.html.contains(b) { return true }
+            if boundary_in_message(msg, "${msg.boundary}-${tag}") { return true }
         }
         return false
     }
     // Generated: collides only if every salted candidate occurs.
     for tag in ["alt", "mixed"] {
-        let b = boundary_for(msg, tag)
-        if msg.text.contains(b) || msg.html.contains(b) { return true }
+        if boundary_in_message(msg, boundary_for(msg, tag)) { return true }
     }
     false
+}
+
+// Estimated rendered wire size of one message (the same
+// accounting validate_message caps per message): base64
+// expansion for attachments/non-7bit bodies, header overhead,
+// names and filenames included. Used for aggregate batch
+// preflight; the session budget charges the actual rendered
+// MIME length again before DATA, so an estimate can only
+// refuse early, never let an over-budget message through.
+pub fn message_wire_estimate(msg: Message) -> u64 {
+    let total = msg.subject.len() + 1024
+    for a in recipients(msg) { total = total + a.name.len() + a.email.len() + 8 }
+    for h in msg.headers { total = total + h.0.len() + h.1.len() * 2 + 8 }
+    if body_is_7bit(msg.text) { total = total + msg.text.len() }
+    else { total = total + msg.text.len() * 4 / 3 + msg.text.len() / 57 + 64 }
+    if body_is_7bit(msg.html) { total = total + msg.html.len() }
+    else { total = total + msg.html.len() * 4 / 3 + msg.html.len() / 57 + 64 }
+    for att in msg.attachments {
+        total = total + att.data.len() * 4 / 3 + att.data.len() / 57
+            + att.filename.len() * 3 + att.content_type.len() + att.content_id.len() + 512
+    }
+    total
+}
+
+// Aggregate batch preflight (wave6 M5): every message may be
+// under the per-message cap while the batch as a whole exceeds
+// the session wire_out/stored budget. Charge estimates in order;
+// the first message that crosses the aggregate is refused by
+// name before anything is connected or sent.
+pub fn mail_budget_check_batch(config: Config, msgs: Vec<Message>) -> Result<MailBudget, str> {
+    if msgs.len() > MAX_BATCH_MESSAGES {
+        return .Err("budget: batch exceeds ${MAX_BATCH_MESSAGES} message budget")
+    }
+    let budget = mail_budget_from_config(config)
+    let valid = mail_budget_validate(budget)
+    if valid is .Err(m) { return .Err(m.clone()) }
+    let idx: u64 = 0
+    for msg in msgs {
+        let estimate = message_wire_estimate(msg)
+        match mail_budget_charge(budget, "stored", "batch[${idx}]", estimate) {
+            .Ok(next) => { budget = next },
+            .Err(m) => return .Err(m.clone()),
+        }
+        match mail_budget_charge(budget, "wire_out", "batch[${idx}]", estimate + 1024) {
+            .Ok(next) => { budget = next },
+            .Err(m) => return .Err(m.clone()),
+        }
+        idx = idx + 1
+    }
+    .Ok(budget)
 }
 
 // A body may go out as 7bit only when every byte is printable
@@ -1555,23 +1745,10 @@ pub fn validate_message(msg: Message) -> Result<bool, str> {
         return .Err("budget: message exceeds ${MAX_CUSTOM_HEADERS} custom header budget")
     }
     if boundary_collides(msg) {
-        return .Err("validation: MIME boundary occurs in the message body")
+        return .Err("validation: MIME boundary occurs in the message (body, headers or attachment metadata)")
     }
-    // Budget is on estimated wire size: base64 expansion (+33%
-    // plus line breaks) for attachments and non-7bit bodies,
-    // per-part/header overhead, names and filenames included.
-    let total = msg.subject.len() + 1024
-    for a in recipients(msg) { total = total + a.name.len() + a.email.len() + 8 }
-    for h in msg.headers { total = total + h.0.len() + h.1.len() * 2 + 8 }
-    if body_is_7bit(msg.text) { total = total + msg.text.len() }
-    else { total = total + msg.text.len() * 4 / 3 + msg.text.len() / 57 + 64 }
-    if body_is_7bit(msg.html) { total = total + msg.html.len() }
-    else { total = total + msg.html.len() * 4 / 3 + msg.html.len() / 57 + 64 }
-    for att in msg.attachments {
-        total = total + att.data.len() * 4 / 3 + att.data.len() / 57
-            + att.filename.len() * 3 + att.content_type.len() + att.content_id.len() + 512
-    }
-    if total > MAX_MESSAGE_BYTES {
+    // Budget is on estimated wire size (message_wire_estimate).
+    if message_wire_estimate(msg) > MAX_MESSAGE_BYTES {
         return .Err("budget: message exceeds ${MAX_MESSAGE_BYTES} byte budget")
     }
     for a in msg.to {
@@ -1746,6 +1923,8 @@ pub fn validate_config(config: Config) -> Result<bool, str> {
     if config.tls_root_pem.len() > 4096 || has_ctl(config.tls_root_pem) {
         return .Err("config: invalid TLS root PEM path")
     }
+    let budget_ok = mail_budget_validate(mail_budget_from_config(config))
+    if budget_ok is .Err(m) { return .Err(m.clone()) }
     if tls_mode == "plain" && !config.allow_insecure_plain
         && lower(config.auth) != "none"
         && (!config.username.is_empty() || !config.password.is_empty()
@@ -1815,6 +1994,23 @@ pub fn recipients(msg: Message) -> Vec<Address> {
     for a in msg.cc { all.push(a.clone()) }
     for a in msg.bcc { all.push(a.clone()) }
     all
+}
+
+// Envelope (RCPT TO) form of recipients(): one RCPT per mailbox,
+// case-insensitively, first occurrence wins. The same address in
+// To and Bcc (or twice in To) must not get two envelope copies;
+// headers still render every listed address. Both the mock
+// dialogue and the real send path use this, so they cannot drift.
+pub fn envelope_recipients(msg: Message) -> Vec<Address> {
+    let out = Vec.new<Address>()
+    let seen = Vec.new<str>()
+    for a in recipients(msg) {
+        let key = lower(a.email)
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(a.clone())
+    }
+    out
 }
 
 // ---------- SMTP replies and commands (pure, mock-tested) ----------
@@ -2341,23 +2537,26 @@ pub fn choose_auth_token_fallback(want: str, offered: Vec<str>, has_token: bool,
     .Err("auth: no supported AUTH mechanism offered")
 }
 
-// Loose LOGIN challenge check: a decoded prompt naming the
-// other credential first is a protocol error, so the password
-// is never sent to a username prompt (or vice versa). Empty or
-// undecodable challenges keep the legacy order.
+// Strict LOGIN challenge check (wave6 M8a minimum): the decoded
+// prompt must name the credential being asked for, in order.
+// A password prompt first, a username prompt second, an unknown
+// prompt, an empty challenge, or undecodable base64 all stop the
+// dialogue before the password is sent (the socket path cancels
+// AUTH with "*" first). Legacy empty/unknown prompts are not a
+// compat mode: they are how a desynced server harvests the
+// password into the wrong field.
 pub fn login_prompt_ok(challenge_b64: str, expect_password: bool) -> bool {
     let decoded = match base64_decode(challenge_b64.trim()) {
         .Ok(v) => std.bytes.to_str(v) ?? "",
-        .Err(_) => return true,
+        .Err(_) => return false,
     }
     let prompt = lower(decoded)
-    if prompt.is_empty() { return true }
+    if prompt.is_empty() { return false }
     let mentions_user = prompt.contains("user") || prompt.contains("login")
     let mentions_pass = prompt.contains("pass")
-    if expect_password { return !(mentions_user && !mentions_pass) }
-    !(mentions_pass && !mentions_user)
+    if expect_password { return mentions_pass && !mentions_user }
+    mentions_user && !mentions_pass
 }
-
 fn expect(reply: Reply, code: u64, what: str) -> Result<bool, str> {
     if reply.code == code { return .Ok(true) }
     .Err("protocol: ${what} failed: ${reply.code} ${sanitize_wire_text(reply.text)}")
@@ -2427,6 +2626,170 @@ pub fn stable_message_id(idempotency_key: str, from_email: str) -> str {
     "<${std.enc.hex_str(digest.slice(0, 16))}@${domain}>"
 }
 
+
+// ---------- SendOutcome (wave6 M6) ----------
+//
+// Typed result of one send attempt. The DATA terminator is the
+// point of no return: failure before it starts is NotSent (safe
+// to retry, ideally with the same Message-ID), failure while
+// writing it or while reading the final reply is Ambiguous (the
+// server may have accepted the message; never retry blindly --
+// reconcile by Message-ID first), a complete final reply is
+// Accepted (250) or Rejected (4xx retryable, 5xx permanent;
+// 552 is Rejected, never Ambiguous). message_id is generated
+// before DATA when the caller left it empty and is returned in
+// every variant. There is no internal retry, ever; after
+// Ambiguous the session is dead and must be reconnected.
+pub struct SendOutcome {
+    // "accepted" | "rejected" | "not_sent" | "ambiguous"
+    kind: str = "not_sent",
+    stage: str = "",
+    code: u64 = 0,
+    reply: str = "",
+    message_id: str = "",
+    retryable: bool = false,
+    accepted_rcpts: Vec<str> = [],
+    rejected_rcpts: Vec<str> = [],
+    cause: str = "",
+}
+
+pub fn send_outcome_accepted(reply: Reply, message_id: str, accepted_rcpts: Vec<str>) -> SendOutcome {
+    // Accepted is exactly a complete 250 final reply. A forged
+    // or misrouted 4xx/5xx here is Rejected, any other code is
+    // Ambiguous -- never Accepted, so the legacy wrapper cannot
+    // report a refused message as sent.
+    if reply.code >= 400 && reply.code < 600 {
+        return send_outcome_rejected("data_final", reply, message_id, accepted_rcpts, [])
+    }
+    if reply.code != 250 {
+        return send_outcome_ambiguous("data_final", message_id,
+            "protocol: unexpected final reply code ${reply.code} after DATA terminator; server state unknown", accepted_rcpts)
+    }
+    SendOutcome {
+        kind: "accepted".clone(), stage: "data_final".clone(),
+        code: reply.code, reply: sanitize_wire_text(reply.text),
+        message_id: message_id.clone(), retryable: false,
+        accepted_rcpts: accepted_rcpts.clone(), rejected_rcpts: [],
+        cause: "".clone(),
+    }
+}
+
+pub fn send_outcome_rejected(stage: str, reply: Reply, message_id: str, accepted_rcpts: Vec<str>, rejected_rcpts: Vec<str>) -> SendOutcome {
+    // Rejected is exactly a complete 4xx/5xx reply. A 250 here
+    // was accepted; any other code leaves the state unknown.
+    if reply.code == 250 {
+        return send_outcome_accepted(reply, message_id, accepted_rcpts)
+    }
+    if reply.code < 400 || reply.code >= 600 {
+        return send_outcome_ambiguous(stage, message_id,
+            "protocol: unexpected reply code ${reply.code} at stage ${sanitize_wire_text(stage)}; server state unknown", accepted_rcpts)
+    }
+    SendOutcome {
+        kind: "rejected".clone(), stage: stage.clone(),
+        code: reply.code, reply: sanitize_wire_text(reply.text),
+        message_id: message_id.clone(),
+        retryable: reply.code >= 400 && reply.code < 500,
+        accepted_rcpts: accepted_rcpts.clone(),
+        rejected_rcpts: rejected_rcpts.clone(), cause: "".clone(),
+    }
+}
+
+pub fn send_outcome_not_sent(stage: str, message_id: str, cause: str, accepted_rcpts: Vec<str>, rejected_rcpts: Vec<str>) -> SendOutcome {
+    // Validation/config refusals are permanent for this message:
+    // retrying it unchanged can never succeed, so an outbox must
+    // not loop on it. Transport/budget/protocol stay retryable
+    // (a new session, or later, can succeed).
+    let cat = mail_error_category(cause)
+    SendOutcome {
+        kind: "not_sent".clone(), stage: stage.clone(), code: 0,
+        reply: "".clone(), message_id: message_id.clone(),
+        retryable: cat != "validation" && cat != "config", accepted_rcpts: accepted_rcpts.clone(),
+        rejected_rcpts: rejected_rcpts.clone(), cause: cause.clone(),
+    }
+}
+
+pub fn send_outcome_ambiguous(stage: str, message_id: str, cause: str, accepted_rcpts: Vec<str>) -> SendOutcome {
+    SendOutcome {
+        kind: "ambiguous".clone(), stage: stage.clone(), code: 0,
+        reply: "".clone(), message_id: message_id.clone(),
+        retryable: false, accepted_rcpts: accepted_rcpts.clone(),
+        rejected_rcpts: [], cause: cause.clone(),
+    }
+}
+
+// Classify the end of DATA. code is the complete final reply
+// code, or 0 when no complete final reply arrived (EOF, timeout,
+// partial/garbage reply, write failure). A complete reply whose
+// code is neither 250 nor 4xx/5xx after the terminator leaves
+// the server state unknown: Ambiguous, not a guess.
+pub fn classify_data_outcome(terminator_started: bool, code: u64, reply_text: str, cause: str, message_id: str, accepted_rcpts: Vec<str>) -> SendOutcome {
+    if !terminator_started {
+        // The terminator never started, so no final reply can
+        // exist: a stray code here must not mark the message
+        // Accepted/Rejected. It was not sent.
+        let why = if cause.is_empty() {
+            "protocol: DATA terminator never started; message not sent".clone()
+        } else { cause.clone() }
+        return send_outcome_not_sent("data_body", message_id, why, accepted_rcpts, [])
+    }
+    if code == 250 {
+        return send_outcome_accepted(Reply { code, text: reply_text.clone() }, message_id, accepted_rcpts)
+    }
+    if code >= 400 && code < 600 {
+        return send_outcome_rejected("data_final", Reply { code, text: reply_text.clone() }, message_id, accepted_rcpts, [])
+    }
+    if code != 0 && terminator_started {
+        return send_outcome_ambiguous("data_final", message_id,
+            "protocol: unexpected final reply code ${code} after DATA terminator; server state unknown", accepted_rcpts)
+    }
+    if terminator_started {
+        return send_outcome_ambiguous("data_final", message_id, cause, accepted_rcpts)
+    }
+    send_outcome_not_sent("data_body", message_id, cause, accepted_rcpts, [])
+}
+
+// Lossy wrapper conversion for the legacy send/smtp_send APIs:
+// Accepted is Ok(final reply text); Ambiguous is an Err that
+// names the Message-ID and forbids blind retry in the message
+// itself, so a caller who ignores SendOutcome still cannot
+// mistake it for an ordinary failure.
+pub fn send_outcome_result(outcome: SendOutcome) -> Result<str, str> {
+    // A struct-literal outcome that contradicts its kind (an
+    // "accepted" 552, a "rejected" 250, a coded not_sent) is a
+    // protocol error, never read at face value. Stage,
+    // message_id, reply and cause are wire/caller text: sanitize
+    // them so they cannot inject a second log/header line.
+    let stage = sanitize_wire_text(outcome.stage)
+    let message_id = sanitize_wire_text(outcome.message_id)
+    if outcome.kind == "accepted" {
+        if outcome.code != 250 {
+            return .Err("protocol: inconsistent outcome kind accepted with code ${outcome.code} at stage ${stage} message_id=${message_id}")
+        }
+        return .Ok(sanitize_wire_text(outcome.reply))
+    }
+    if outcome.kind == "ambiguous" {
+        if outcome.code != 0 {
+            return .Err("protocol: inconsistent outcome kind ambiguous with code ${outcome.code} at stage ${stage} message_id=${message_id}")
+        }
+        return .Err("ambiguous: DATA outcome unknown at stage ${stage}; do not retry blindly, reconcile message_id=${message_id} first: ${sanitize_wire_text(outcome.cause)}")
+    }
+    if outcome.kind == "rejected" {
+        if outcome.code < 400 || outcome.code >= 600 {
+            return .Err("protocol: inconsistent outcome kind rejected with code ${outcome.code} at stage ${stage} message_id=${message_id}")
+        }
+        return .Err("protocol: ${stage} failed: ${outcome.code} ${sanitize_wire_text(outcome.reply)} message_id=${message_id}")
+    }
+    if outcome.kind != "not_sent" {
+        return .Err("protocol: unknown outcome kind ${sanitize_wire_text(outcome.kind)} at stage ${stage} message_id=${message_id}")
+    }
+    if outcome.code != 0 {
+        return .Err("protocol: inconsistent outcome kind not_sent with code ${outcome.code} at stage ${stage} message_id=${message_id}")
+    }
+    if outcome.cause.is_empty() {
+        return .Err("transport: not sent at stage ${stage} message_id=${message_id}")
+    }
+    .Err(sanitize_wire_text(outcome.cause))
+}
 
 pub struct Mock {
     replies: Vec<str> = [],
@@ -2561,7 +2924,8 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
             let ok6 = expect(r1r, 334, "AUTH LOGIN")
             if ok6 is .Err(e) { return .Err(e.clone()) }
             if !login_prompt_ok(r1r.text, false) {
-                return .Err("protocol: AUTH LOGIN challenge does not ask for the username first")
+                sent.push("*\r\n")
+                return .Err("protocol: AUTH LOGIN challenge does not ask for the username first; AUTH cancelled, no password sent")
             }
             sent.push(auth_login_user(config.username))
             let r2 = mock_next(mut mock)
@@ -2570,7 +2934,8 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
             let ok7 = expect(r2r, 334, "AUTH LOGIN username")
             if ok7 is .Err(e) { return .Err(e.clone()) }
             if !login_prompt_ok(r2r.text, true) {
-                return .Err("protocol: AUTH LOGIN challenge does not ask for the password; refusing to send it")
+                sent.push("*\r\n")
+                return .Err("protocol: AUTH LOGIN challenge does not ask for the password; AUTH cancelled, refusing to send it")
             }
             sent.push(auth_login_pass(config.password))
             let r3 = mock_next(mut mock)
@@ -2647,7 +3012,7 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
         let ok9 = expect(mf_r, 250, "MAIL FROM")
         if ok9 is .Err(m) { return .Err(m.clone()) }
 
-        for rcpt in recipients(msg) {
+        for rcpt in envelope_recipients(msg) {
             sent.push(rcpt_cmd(rcpt.email))
             let r = mock_next(mut mock)
             if r is .Err(m) { return .Err(m.clone()) }
@@ -2691,6 +3056,21 @@ pub linear struct Conn {
     pending: Vec<u8> = [],
     read_timeout_ms: u64 = 30000,
     write_timeout_ms: u64 = 30000,
+}
+
+// STARTTLS desync guard (wave6 M1): after the STARTTLS go-ahead
+// reply, ANY leftover plaintext is fatal before the ClientHello --
+// decoded text in `buffer` and a partial UTF-8 scalar tail in
+// `pending` alike. Pending is never carried into the TLS Conn and
+// never force-decoded; a scalar split *inside* a reply line is
+// completed by the next chunk long before this check. Bytes still
+// in the kernel socket are outside this check (inherent; the TLS
+// handshake must fail on them).
+pub fn assert_no_pre_tls_leftover(buffer: str, pending: Vec<u8>) -> Result<bool, str> {
+    if !buffer.is_empty() || !pending.is_empty() {
+        return .Err("tls: server sent extra data before STARTTLS")
+    }
+    .Ok(true)
 }
 
 fn resolve_addrs(host: str, port: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
@@ -3045,10 +3425,12 @@ fn conn_read_more_budget(move conn: Conn, budget_cap_ms: u64) -> (Conn, Result<b
 }
 
 // One non-blocking read attempt for IMAP IDLE polling.
-// Returns 1 when bytes arrived, 0 when nothing is ready yet
-// (or the peer closed; the caller's deadline bounds that case),
-// 2 on invalid UTF-8 (protocol error; caller must abort).
-// Plain sockets are non-blocking from connect onwards.
+// Returns 1 when bytes arrived, 0 when nothing is ready yet,
+// 2 on invalid UTF-8 (protocol error; caller must abort), and
+// 3 when the peer closed or the transport failed (terminal:
+// polling a dead socket until the IDLE deadline would hang
+// for up to the full timeout). Plain sockets are
+// non-blocking from connect onwards.
 fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
     needs { std.sys.Net, std.sys.Clock, tls.Tls }
 {
@@ -3056,8 +3438,19 @@ fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
     match move transport {
         .Plain(fd) => {
             let chunk = std.bytes.Bytes.with_capacity(16384)
-            let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
-            if n == 0 { return (Conn { transport: .Plain(fd), buffer, pending, read_timeout_ms, write_timeout_ms }, 0) }
+            let got: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv(fd, mut chunk)?)
+            } catch { e => .Err(e) }
+            let n: u64 = match got {
+                .Ok(v) => v,
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        return (Conn { transport: .Plain(fd), buffer, pending, read_timeout_ms, write_timeout_ms }, 0)
+                    }
+                    return (Conn { transport: .Plain(fd), buffer, pending, read_timeout_ms, write_timeout_ms }, 3)
+                }
+            }
+            if n == 0 { return (Conn { transport: .Plain(fd), buffer, pending, read_timeout_ms, write_timeout_ms }, 3) }
             match transport_decode_chunk(pending, chunk.into_vec()) {
                 .Ok((text, rest)) => {
                     buffer.push(text)
@@ -3079,7 +3472,8 @@ fn conn_try_read_more(move conn: Conn) -> (Conn, u64)
                         .Err(_) => (Conn { transport: .Tls(next), buffer, pending: [], read_timeout_ms, write_timeout_ms }, 2),
                     }
                 }
-                _ => (Conn { transport: .Tls(next), buffer, pending, read_timeout_ms, write_timeout_ms }, 0),
+                .Blocked => (Conn { transport: .Tls(next), buffer, pending, read_timeout_ms, write_timeout_ms }, 0),
+                _ => (Conn { transport: .Tls(next), buffer, pending, read_timeout_ms, write_timeout_ms }, 3),
             }
         }
     }
@@ -3220,6 +3614,7 @@ pub fn prepare_mime(config: Config, msg: Message, now_ns: i64, fill_missing: boo
             config.dkim_canonicalization.clone()
         },
         timestamp: if now_ns > 0 { (now_ns / 1000000000).to_u64() } else { 0 },
+        allow_nonconstant_time_rsa: config.dkim_allow_nonconstant_time_rsa,
     }
     dkim_sign(mime, dkim)
 }
@@ -3291,6 +3686,22 @@ fn os_random_bytes(n: u64, what: str) -> Result<Vec<u8>, str>
 pub fn prepare_mime_random(config: Config, msg: Message, now_ns: i64) -> Result<str, str>
     needs { std.sys.Random }
 {
+    match prepare_mime_random_with_id(config, msg, now_ns) {
+        .Ok((mime, _id)) => .Ok(mime),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// As prepare_mime_random, also returning the Message-ID that
+// will go on the wire (caller-set or freshly generated), so
+// SendOutcome can return it in every variant. The random
+// boundary candidate is scanned against the whole message
+// (boundary_in_message), not just the bodies; up to 8 candidates
+// are tried and exhaustion is an error, never a deterministic
+// fallback.
+pub fn prepare_mime_random_with_id(config: Config, msg: Message, now_ns: i64) -> Result<(str, str), str>
+    needs { std.sys.Random }
+{
     let out_msg = msg.clone()
     if out_msg.date.is_empty() {
         match format_date_checked(now_ns / 1000000000) {
@@ -3323,10 +3734,8 @@ pub fn prepare_mime_random(config: Config, msg: Message, now_ns: i64) -> Result<
                 .Ok(v) => v,
                 .Err(m) => return .Err(m.clone()),
             }
-            if !msg.text.contains("${candidate}-alt")
-                && !msg.html.contains("${candidate}-alt")
-                && !msg.text.contains("${candidate}-mixed")
-                && !msg.html.contains("${candidate}-mixed") {
+            if !boundary_in_message(out_msg, "${candidate}-alt")
+                && !boundary_in_message(out_msg, "${candidate}-mixed") {
                 out_msg.boundary = candidate
                 placed = true
                 break
@@ -3334,10 +3743,13 @@ pub fn prepare_mime_random(config: Config, msg: Message, now_ns: i64) -> Result<
             attempt = attempt + 1
         }
         if !placed {
-            return .Err("transport: could not place a random MIME boundary clear of the body; refusing to send")
+            return .Err("transport: could not place a random MIME boundary clear of the message; refusing to send")
         }
     }
-    prepare_mime(config, out_msg, now_ns, false)
+    match prepare_mime(config, out_msg.clone(), now_ns, false) {
+        .Ok(mime) => .Ok((mime, out_msg.message_id.clone())),
+        .Err(m) => .Err(m.clone()),
+    }
 }
 
 // ---------- SMTP session (multi-message connection) ----------
@@ -3356,6 +3768,9 @@ pub linear struct Smtp {
     // text on post-AUTH commands (smtp_send/noop/rset/quit);
     // config.password/oauth_token themselves are scrubbed.
     redact: Vec<str> = [],
+    // Aggregate session budget (wave6 M5), charged per message
+    // before DATA; a batch over one session shares it.
+    budget: MailBudget = MailBudget {},
 }
 
 // True when bytes are already buffered before a command is
@@ -3414,13 +3829,15 @@ fn smtp_auth(move conn: Conn, config: Config, caps: Vec<str>, secure: bool, tls_
         let reply1 = match r1 { .Ok(v) => v, .Err(m) => return (c1, .Err(m.clone())) }
         if reply1.code != 334 { return (c1, .Err("auth: AUTH LOGIN failed: ${reply1.code} ${sanitize_wire_text(reply1.text)}")) }
         if !login_prompt_ok(reply1.text, false) {
-            return (c1, .Err("protocol: AUTH LOGIN challenge does not ask for the username first"))
+            let (cx, _cancelled) = conn_write(move c1, "*\r\n")
+            return (cx, .Err("protocol: AUTH LOGIN challenge does not ask for the username first; AUTH cancelled, no password sent"))
         }
         let (c2, r2) = smtp_command(move c1, auth_login_user(config.username), "AUTH LOGIN username")
         let reply2 = match r2 { .Ok(v) => v, .Err(m) => return (c2, .Err(m.clone())) }
         if reply2.code != 334 { return (c2, .Err("auth: AUTH LOGIN username failed: ${reply2.code} ${sanitize_wire_text(reply2.text)}")) }
         if !login_prompt_ok(reply2.text, true) {
-            return (c2, .Err("protocol: AUTH LOGIN challenge does not ask for the password; refusing to send it"))
+            let (cx, _cancelled) = conn_write(move c2, "*\r\n")
+            return (cx, .Err("protocol: AUTH LOGIN challenge does not ask for the password; AUTH cancelled, refusing to send it"))
         }
         let (c3, r3) = smtp_command(move c2, auth_login_pass(config.password), "AUTH LOGIN password")
         return match r3 {
@@ -3550,9 +3967,9 @@ fn smtp_connect_inner(config: Config) -> Result<Smtp, str>
         if st_r is .Err(m) { conn_close(move conn); return .Err(m.clone()) }
         let st = match st_r { .Ok(v) => v, .Err(_) => Reply {} }
         if st.code != 220 { conn_close(move conn); return .Err("tls: STARTTLS failed: ${st.code} ${sanitize_wire_text(st.text)}") }
-        if !conn.buffer.is_empty() {
+        if assert_no_pre_tls_leftover(conn.buffer, conn.pending) is .Err(m) {
             conn_close(move conn)
-            return .Err("tls: server sent extra data before STARTTLS")
+            return .Err(m.clone())
         }
         let Conn { transport: plain_t, .. } = move conn
         let plain_fd = match move plain_t {
@@ -3590,34 +4007,67 @@ fn smtp_connect_inner(config: Config) -> Result<Smtp, str>
     let session_config = config.clone()
     session_config.password = "".clone()
     session_config.oauth_token = "".clone()
-    .Ok(Smtp { conn, config: session_config, capabilities: caps, secure, used: false, alive: true, redact: config_secrets(config) })
+    .Ok(Smtp { conn, config: session_config, capabilities: caps, secure, used: false, alive: true, redact: config_secrets(config), budget: mail_budget_from_config(config) })
 }
 
-fn smtp_fail(move session: Smtp, message: str) -> (Smtp, Result<str, str>)
+fn reply_wire_len(reply: Reply) -> u64 {
+    let total: u64 = 0
+    for line in reply.lines { total = total + line.len() + 2 }
+    if total == 0 { reply.text.len() + 6 } else { total }
+}
+
+fn smtp_rebuild(move conn: Conn, config: Config, capabilities: Vec<str>, secure: bool, used: bool, alive: bool, redact: Vec<str>, budget: MailBudget) -> Smtp {
+    Smtp { conn, config: config.clone(), capabilities: capabilities.clone(), secure, used, alive, redact: redact.clone(), budget: budget.clone() }
+}
+
+// RSET-recover after a pre-terminator failure (Rejected or
+// NotSent): the transaction never reached DATA completion, so
+// the session can usually continue. A 421 reply means the
+// server is closing: no RSET, session dead. Never called after
+// Ambiguous or a body/terminator write failure, where an RSET
+// line could be eaten as message body.
+fn smtp_fail_outcome(move session: Smtp, outcome: SendOutcome) -> (Smtp, SendOutcome)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    // Try to leave the connection usable for the next message.
-    let Smtp { conn, config, capabilities, secure, redact, .. } = move session
+    if outcome.code == 421 {
+        let Smtp { conn, config, capabilities, secure, redact, budget, .. } = move session
+        return (smtp_rebuild(move conn, config, capabilities, secure, true, false, redact, budget), outcome.clone())
+    }
+    let Smtp { conn, config, capabilities, secure, redact, budget, .. } = move session
     let (c1, r) = smtp_command(move conn, rset_cmd(), "RSET")
     let recovered = match r { .Ok(reply) => reply.code == 250, .Err(_) => false }
-    let back = Smtp { conn: c1, config, capabilities, secure, used: true, alive: recovered, redact }
-    (back, .Err(message.clone()))
+    (smtp_rebuild(move c1, config, capabilities, secure, true, recovered, redact, budget), outcome.clone())
 }
 
-// Send one message on an open session. Fills Date and Message-ID
-// when left empty, DKIM-signs when configured, and returns the
-// server's final 250 text. A failed transaction is RSET so the
-// session stays usable; check session.alive before reusing it
-// after a transport-level failure.
+// Send one message on an open session, returning the typed
+// SendOutcome. Fills Date/Message-ID/boundary from OS entropy
+// when empty, DKIM-signs when configured, charges the session
+// MailBudget before DATA, writes the DATA body and the
+// terminator as separate writes, and classifies the end of DATA
+// exactly as classify_data_outcome documents. After Ambiguous
+// the session is dead (alive=false); after Accepted/Rejected it
+// continues via RSET on the next send, unless extra reply data
+// (e.g. a second 421) is already buffered, which kills it.
+pub fn smtp_send_outcome(move session: Smtp, msg: Message) -> (Smtp, SendOutcome)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let secrets = session.redact.clone()
+    let (back, outcome) = smtp_send_outcome_inner(move session, msg)
+    let clean = outcome.clone()
+    clean.reply = redact_secrets(clean.reply, secrets.clone())
+    clean.cause = redact_secrets(clean.cause, secrets)
+    (back, clean)
+}
+
+// Legacy lossy form of smtp_send_outcome: Ok is the final 250
+// text; Ambiguous becomes an Err naming the Message-ID (see
+// send_outcome_result). Prefer smtp_send_outcome for any
+// retry/outbox logic.
 pub fn smtp_send(move session: Smtp, msg: Message) -> (Smtp, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
 {
-    // Post-AUTH the server already holds the credential and can
-    // echo it in a MAIL FROM / RCPT / DATA error (or the final
-    // 250 text): redact exactly like send()/send_many() do.
-    let secrets = session.redact.clone()
-    let (back, result) = smtp_send_inner(move session, msg)
-    (back, smtp_result_redacted(result, secrets))
+    let (back, outcome) = smtp_send_outcome(move session, msg)
+    (back, send_outcome_result(outcome))
 }
 
 fn smtp_result_redacted(result: Result<str, str>, secrets: Vec<str>) -> Result<str, str> {
@@ -3627,69 +4077,197 @@ fn smtp_result_redacted(result: Result<str, str>, secrets: Vec<str>) -> Result<s
     }
 }
 
-fn smtp_send_inner(move session: Smtp, msg: Message) -> (Smtp, Result<str, str>)
+fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutcome)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
 {
-    if !session.alive {
-        return (session, .Err("transport: smtp session is closed"))
-    }
-    let checked = validate_message(msg)
-    if checked is .Err(m) { return (session, .Err(m.clone())) }
-    let mime = match prepare_mime_random(session.config, msg, std.sys.Clock.wall().ns) {
+    // Message-ID first, before validation or DATA, so every
+    // outcome variant can return it. A caller-set ID is kept
+    // verbatim (validation below still refuses a malformed one).
+    let out_msg = match ensure_message_id(msg) {
         .Ok(v) => v,
-        .Err(m) => return (session, .Err(m.clone())),
+        .Err(m) => return (session, send_outcome_not_sent("message_id", msg.message_id.clone(), m.clone(), [], [])),
+    }
+    let message_id = out_msg.message_id.clone()
+    if !session.alive {
+        return (session, send_outcome_not_sent("connect", message_id, "transport: smtp session is closed", [], []))
+    }
+    let checked = validate_message(out_msg)
+    if checked is .Err(m) {
+        return (session, send_outcome_not_sent("validation", message_id, m.clone(), [], []))
+    }
+    let mime = match prepare_mime_random(session.config, out_msg, std.sys.Clock.wall().ns) {
+        .Ok(v) => v,
+        .Err(m) => return (session, send_outcome_not_sent("prepare", message_id, m.clone(), [], [])),
     }
     let limits_ok = check_smtp_limits(session.capabilities, mime)
-    if limits_ok is .Err(m) { return (session, .Err(m.clone())) }
-    let Smtp { conn, config, capabilities, secure, used, alive, redact } = move session
-    let cur = Smtp { conn, config, capabilities, secure, used, alive, redact }
-    if cur.used {
-        let Smtp { conn: c0, config: cfg0, capabilities: caps0, secure: sec0, redact: redact0, .. } = move cur
-        let (c1, r) = smtp_command(move c0, rset_cmd(), "RSET")
-        let reply = match r { .Ok(v) => v, .Err(m) => return (Smtp { conn: c1, config: cfg0, capabilities: caps0, secure: sec0, used: true, alive: false, redact: redact0.clone() }, .Err(m.clone())) }
-        if reply.code != 250 {
-            return (Smtp { conn: c1, config: cfg0, capabilities: caps0, secure: sec0, used: true, alive: false, redact: redact0.clone() }, .Err("protocol: RSET failed: ${reply.code} ${sanitize_wire_text(reply.text)}"))
-        }
-        cur = Smtp { conn: c1, config: cfg0, capabilities: caps0, secure: sec0, used: true, alive: true, redact: redact0 }
+    if limits_ok is .Err(m) {
+        return (session, send_outcome_not_sent("limits", message_id, m.clone(), [], []))
     }
-    let Smtp { conn: c2, config: cfg, capabilities: caps, secure: sec, redact, .. } = move cur
-    let (c3, mf_r) = smtp_command(move c2, mail_from_cmd_for(msg.from.email, caps, mime), "MAIL FROM")
+    // Aggregate budget, charged before any command for this
+    // message: stored = rendered MIME held, wire_out = MIME plus
+    // envelope/terminator overhead. Both charges are checked
+    // before either is applied, so refusal sends 0 DATA bytes
+    // and leaves the session budget untouched.
+    let budget = session.budget.clone()
+    let charged = match mail_budget_charge(budget, "stored", "prepare", mime.len()) {
+        .Ok(next) => match mail_budget_charge(next, "wire_out", "data", mime.len() + 1024) {
+            .Ok(next2) => next2,
+            .Err(m) => return (session, send_outcome_not_sent("budget", message_id, m.clone(), [], [])),
+        },
+        .Err(m) => return (session, send_outcome_not_sent("budget", message_id, m.clone(), [], [])),
+    }
+    budget = charged
+    let Smtp { conn, config, capabilities, secure, used, redact, .. } = move session
+    let cur = smtp_rebuild(move conn, config, capabilities, secure, used, true, redact, budget.clone())
+    if cur.used {
+        let Smtp { conn: c0, config: cfg0, capabilities: caps0, secure: sec0, redact: redact0, budget: budget0, .. } = move cur
+        let (c1, r) = smtp_command(move c0, rset_cmd(), "RSET")
+        let reply = match r {
+            .Ok(v) => v,
+            .Err(m) => return (smtp_rebuild(move c1, cfg0, caps0, sec0, true, false, redact0, budget0),
+                send_outcome_not_sent("RSET", message_id, m.clone(), [], [])),
+        }
+        if reply.code != 250 {
+            let outcome = if reply.code >= 400 && reply.code < 600 {
+                send_outcome_rejected("RSET", reply, message_id, [], [])
+            } else {
+                send_outcome_not_sent("RSET", message_id,
+                    "protocol: RSET failed: ${reply.code} ${sanitize_wire_text(reply.text)}", [], [])
+            }
+            return (smtp_rebuild(move c1, cfg0, caps0, sec0, true, false, redact0, budget0), outcome)
+        }
+        cur = smtp_rebuild(move c1, cfg0, caps0, sec0, true, true, redact0, budget0)
+    }
+    let Smtp { conn: c2, config: cfg, capabilities: caps, secure: sec, redact, budget: budget1, .. } = move cur
+    budget = budget1
+    let accepted = Vec.new<str>()
+    let (c3, mf_r) = smtp_command(move c2, mail_from_cmd_for(out_msg.from.email, caps, mime), "MAIL FROM")
     let mf = match mf_r {
         .Ok(v) => v,
-        .Err(m) => return smtp_fail(Smtp { conn: c3, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, m.clone()),
+        .Err(m) => return smtp_fail_outcome(
+            smtp_rebuild(move c3, cfg, caps, sec, true, true, redact, budget),
+            send_outcome_not_sent("MAIL FROM", message_id, m.clone(), accepted, [])),
+    }
+    match mail_budget_charge(budget, "wire_in", "MAIL FROM", reply_wire_len(mf)) {
+        .Ok(next) => { budget = next },
+        .Err(m) => return smtp_fail_outcome(
+            smtp_rebuild(move c3, cfg, caps, sec, true, true, redact, budget),
+            send_outcome_not_sent("budget", message_id, m.clone(), accepted, [])),
     }
     if mf.code != 250 {
-        return smtp_fail(Smtp { conn: c3, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, "protocol: MAIL FROM failed: ${mf.code} ${sanitize_wire_text(mf.text)}")
+        let outcome = if mf.code >= 400 && mf.code < 600 {
+            send_outcome_rejected("MAIL FROM", mf, message_id, accepted, [])
+        } else {
+            send_outcome_not_sent("MAIL FROM", message_id,
+                "protocol: MAIL FROM failed: ${mf.code} ${sanitize_wire_text(mf.text)}", accepted, [])
+        }
+        return smtp_fail_outcome(smtp_rebuild(move c3, cfg, caps, sec, true, true, redact, budget), outcome)
     }
     let conn_now = c3
-    for rcpt in recipients(msg) {
+    for rcpt in envelope_recipients(out_msg) {
         let (ci, r) = smtp_command(move conn_now, rcpt_cmd(rcpt.email), "RCPT TO")
         conn_now = ci
         let rr = match r {
             .Ok(v) => v,
-            .Err(m) => return smtp_fail(Smtp { conn: conn_now, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, m.clone()),
+            .Err(m) => return smtp_fail_outcome(
+                smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget),
+                send_outcome_not_sent("RCPT TO", message_id, m.clone(), accepted, [rcpt.email.clone()])),
+        }
+        match mail_budget_charge(budget, "wire_in", "RCPT TO", reply_wire_len(rr)) {
+            .Ok(next) => { budget = next },
+            .Err(m) => return smtp_fail_outcome(
+                smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget),
+                send_outcome_not_sent("budget", message_id, m.clone(), accepted, [])),
         }
         if rr.code != 250 && rr.code != 251 && rr.code != 252 {
-            return smtp_fail(Smtp { conn: conn_now, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, "protocol: RCPT TO ${rcpt.email} failed: ${rr.code} ${sanitize_wire_text(rr.text)}")
+            // One refusal fails the whole message (no partial
+            // send); accepted/rejected lists record how far the
+            // envelope got.
+            let outcome = if rr.code >= 400 && rr.code < 600 {
+                send_outcome_rejected("RCPT TO", rr, message_id, accepted, [rcpt.email.clone()])
+            } else {
+                send_outcome_not_sent("RCPT TO", message_id,
+                    "protocol: RCPT TO ${rcpt.email} failed: ${rr.code} ${sanitize_wire_text(rr.text)}",
+                    accepted, [rcpt.email.clone()])
+            }
+            return smtp_fail_outcome(smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget), outcome)
         }
+        accepted.push(rcpt.email.clone())
     }
     let (c4, dr_r) = smtp_command(move conn_now, data_cmd(), "DATA")
     let dr = match dr_r {
         .Ok(v) => v,
-        .Err(m) => return smtp_fail(Smtp { conn: c4, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, m.clone()),
+        .Err(m) => return smtp_fail_outcome(
+            smtp_rebuild(move c4, cfg, caps, sec, true, true, redact, budget),
+            send_outcome_not_sent("DATA", message_id, m.clone(), accepted, [])),
+    }
+    match mail_budget_charge(budget, "wire_in", "DATA", reply_wire_len(dr)) {
+        .Ok(next) => { budget = next },
+        .Err(m) => return smtp_fail_outcome(
+            smtp_rebuild(move c4, cfg, caps, sec, true, true, redact, budget),
+            send_outcome_not_sent("budget", message_id, m.clone(), accepted, [])),
     }
     if dr.code != 354 {
-        return smtp_fail(Smtp { conn: c4, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, "protocol: DATA failed: ${dr.code} ${sanitize_wire_text(dr.text)}")
+        let outcome = if dr.code >= 400 && dr.code < 600 {
+            send_outcome_rejected("DATA", dr, message_id, accepted, [])
+        } else {
+            send_outcome_not_sent("DATA", message_id,
+                "protocol: DATA failed: ${dr.code} ${sanitize_wire_text(dr.text)}", accepted, [])
+        }
+        return smtp_fail_outcome(smtp_rebuild(move c4, cfg, caps, sec, true, true, redact, budget), outcome)
     }
-    let (c5, fin_r) = smtp_command(move c4, smtp_data_payload(mime), "message body")
+    if smtp_unsolicited_data(c4.buffer) {
+        // Extra reply data before the body: desync. Sending the
+        // body now could turn it into commands. NotSent, dead.
+        return (smtp_rebuild(move c4, cfg, caps, sec, true, false, redact, budget),
+            send_outcome_not_sent("DATA", message_id,
+                "protocol: unsolicited extra SMTP reply data before message body; session desynced", accepted, []))
+    }
+    // Body and terminator are separate writes: that boundary is
+    // what makes NotSent vs Ambiguous decidable. A body write
+    // failure is NotSent (terminator never started); the session
+    // is dead either way, because the server is still reading
+    // DATA and any further line would be eaten as body.
+    // smtp_data_payload owns the terminator CRLF rule (no
+    // extra blank line when the MIME already ends in CRLF);
+    // split its output so body and terminator stay separate
+    // writes without changing the wire bytes.
+    let payload = smtp_data_payload(mime)
+    let data_body = payload[0..payload.len() - 3].clone()
+    let (c5, body_wrote) = conn_write(move c4, data_body)
+    if body_wrote is .Err(m) {
+        return (smtp_rebuild(move c5, cfg, caps, sec, true, false, redact, budget),
+            classify_data_outcome(false, 0, "", "${m} during message body", message_id, accepted))
+    }
+    let (c6, term_wrote) = conn_write(move c5, ".\r\n")
+    if term_wrote is .Err(m) {
+        return (smtp_rebuild(move c6, cfg, caps, sec, true, false, redact, budget),
+            send_outcome_ambiguous("data_terminator", message_id, "${m} during DATA terminator", accepted))
+    }
+    let (c7, fin_r) = conn_reply(move c6)
     let fin = match fin_r {
         .Ok(v) => v,
-        .Err(m) => return (Smtp { conn: c5, config: cfg, capabilities: caps, secure: sec, used: true, alive: false, redact: redact.clone() }, .Err(m.clone())),
+        // EOF/timeout/partial ("25" then close)/garbage after the
+        // terminator: the server may have accepted. Ambiguous.
+        .Err(m) => return (smtp_rebuild(move c7, cfg, caps, sec, true, false, redact, budget),
+            classify_data_outcome(true, 0, "", "${m} while reading final DATA reply", message_id, accepted)),
     }
-    if fin.code != 250 {
-        return smtp_fail(Smtp { conn: c5, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, "protocol: message body failed: ${fin.code} ${sanitize_wire_text(fin.text)}")
+    let outcome = classify_data_outcome(true, fin.code, fin.text, "", message_id, accepted)
+    let wire_in_ok = match mail_budget_charge(budget, "wire_in", "data_final", reply_wire_len(fin)) {
+        .Ok(next) => { budget = next; true },
+        .Err(_) => false,
     }
-    (Smtp { conn: c5, config: cfg, capabilities: caps, secure: sec, used: true, alive: true, redact: redact.clone() }, .Ok(fin.text.clone()))
+    if outcome.kind == "ambiguous" || outcome.code == 421 || !wire_in_ok
+        || smtp_unsolicited_data(c7.buffer) {
+        // Ambiguous, closing, budget-exhausted, or a second reply
+        // (421) already buffered: session must not be reused.
+        // The outcome itself stands (Accepted stays Accepted).
+        return (smtp_rebuild(move c7, cfg, caps, sec, true, false, redact, budget), outcome)
+    }
+    if outcome.kind == "rejected" {
+        return smtp_fail_outcome(smtp_rebuild(move c7, cfg, caps, sec, true, true, redact, budget), outcome)
+    }
+    (smtp_rebuild(move c7, cfg, caps, sec, true, true, redact, budget), outcome)
 }
 
 pub fn smtp_noop(move session: Smtp) -> (Smtp, Result<str, str>)
@@ -3753,51 +4331,129 @@ pub fn smtp_close(move session: Smtp)
     conn_close(move conn)
 }
 
-// Send one message on a fresh connection.
+// Fill an empty Message-ID from OS entropy (fail-closed, no
+// deterministic fallback); a caller-set ID is kept verbatim.
+pub fn ensure_message_id(msg: Message) -> Result<Message, str>
+    needs { std.sys.Random }
+{
+    let out_msg = msg.clone()
+    if out_msg.message_id.is_empty() {
+        let entropy = match os_random_bytes(16, "Message-ID") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        match message_id_from_entropy(entropy, msg.from.email) {
+            .Ok(v) => { out_msg.message_id = v },
+            .Err(m) => return .Err(m.clone()),
+        }
+    }
+    .Ok(out_msg)
+}
+
+// Send one message on a fresh connection, returning the typed
+// SendOutcome. The Message-ID is generated before connecting,
+// so even a connect failure returns it as NotSent(stage=connect)
+// and a caller retry can reuse the same ID. No internal retry.
+pub fn send_outcome(config: Config, msg: Message) -> SendOutcome
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let with_id = match ensure_message_id(msg) {
+        .Ok(v) => v,
+        .Err(m) => return send_outcome_not_sent("message_id", msg.message_id.clone(), m.clone(), [], []),
+    }
+    let message_id = with_id.message_id.clone()
+    let checked = validate_message(with_id)
+    if checked is .Err(m) {
+        return send_outcome_not_sent("validation", message_id, m.clone(), [], [])
+    }
+    let session = match smtp_connect(config.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return send_outcome_not_sent("connect", message_id,
+            redact_secrets(m, config_secrets(config)), [], []),
+    }
+    let (s1, outcome) = smtp_send_outcome(move session, with_id)
+    smtp_quit(move s1)
+    let clean = outcome.clone()
+    clean.reply = redact_secrets(clean.reply, config_secrets(config.clone()))
+    clean.cause = redact_secrets(clean.cause, config_secrets(config))
+    clean
+}
+
+// Send one message on a fresh connection (legacy lossy form of
+// send_outcome; Ambiguous is an Err naming the Message-ID).
 pub fn send(config: Config, msg: Message) -> Result<str, str>
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
-    let checked = validate_message(msg)
-    if checked is .Err(m) { return .Err(m.clone()) }
-    let session = match smtp_connect(config) {
-        .Ok(v) => v,
-        .Err(m) => return .Err(m.clone()),
-    }
-    let (s1, result) = smtp_send(move session, msg)
-    smtp_quit(move s1)
-    match result {
-        .Ok(v) => .Ok(v),
-        .Err(m) => .Err(redact_secrets(m, config_secrets(config))),
-    }
+    send_outcome_result(send_outcome(config, msg))
 }
 
-// Send many messages over one connection. Returns one result per
-// message, in order; a rejected message does not stop the rest.
-// Err is only for failing to connect or authenticate at all.
-pub fn send_many(config: Config, msgs: Vec<Message>) -> Result<Vec<Result<str, str>>, str>
+// Send many messages over one connection, one SendOutcome per
+// message in order. The session MailBudget is shared across the
+// batch: a message that crosses the aggregate is NotSent
+// (stage=budget) before its DATA, earlier messages stand. An
+// Ambiguous message kills the session; every later message is
+// then NotSent(stage=connect) with its own Message-ID, never
+// silently skipped and never retried on a fresh connection
+// behind the caller's back. Err is only for batch-cap or
+// connect/auth failure before any message.
+pub fn send_many_outcomes(config: Config, msgs: Vec<Message>) -> Result<Vec<SendOutcome>, str>
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
 {
     if msgs.len() > MAX_BATCH_MESSAGES {
         return .Err("budget: batch exceeds ${MAX_BATCH_MESSAGES} message budget")
     }
-    let session = match smtp_connect(config) {
-        .Ok(v) => v,
-        .Err(m) => return .Err(m.clone()),
-    }
-    let results = Vec.new<Result<str, str>>()
-    let cur = move session
+    // IDs up front, so dead-session outcomes still carry them.
+    let prepared = Vec.new<Message>()
+    let id_errors = Vec.new<str>()
     for msg in msgs {
-        if !cur.alive {
-            results.push(.Err("transport: smtp session is closed"))
+        match ensure_message_id(msg) {
+            .Ok(v) => { prepared.push(v); id_errors.push("".clone()) },
+            .Err(m) => { prepared.push(msg.clone()); id_errors.push(m.clone()) },
+        }
+    }
+    let session = match smtp_connect(config.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(redact_secrets(m, config_secrets(config))),
+    }
+    let outcomes = Vec.new<SendOutcome>()
+    let cur = move session
+    let idx: u64 = 0
+    for msg in prepared {
+        if !id_errors[idx].is_empty() {
+            outcomes.push(send_outcome_not_sent("message_id", msg.message_id.clone(), id_errors[idx].clone(), [], []))
+            idx = idx + 1
             continue
         }
-        let (next, result) = smtp_send(move cur, msg)
+        if !cur.alive {
+            outcomes.push(send_outcome_not_sent("connect", msg.message_id.clone(),
+                "transport: smtp session is closed", [], []))
+            idx = idx + 1
+            continue
+        }
+        let (next, outcome) = smtp_send_outcome(move cur, msg)
         cur = next
-        results.push(match result {
-            .Ok(v) => .Ok(v),
-            .Err(m) => .Err(redact_secrets(m, config_secrets(config.clone()))),
-        })
+        let clean = outcome.clone()
+        clean.reply = redact_secrets(clean.reply, config_secrets(config.clone()))
+        clean.cause = redact_secrets(clean.cause, config_secrets(config.clone()))
+        outcomes.push(clean)
+        idx = idx + 1
     }
     smtp_quit(move cur)
-    .Ok(results)
+    .Ok(outcomes)
+}
+
+// Send many messages over one connection (legacy lossy form of
+// send_many_outcomes). Returns one result per message, in
+// order; a rejected message does not stop the rest.
+pub fn send_many(config: Config, msgs: Vec<Message>) -> Result<Vec<Result<str, str>>, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    match send_many_outcomes(config, msgs) {
+        .Ok(outcomes) => {
+            let results = Vec.new<Result<str, str>>()
+            for outcome in outcomes { results.push(send_outcome_result(outcome)) }
+            .Ok(results)
+        }
+        .Err(m) => .Err(m.clone()),
+    }
 }

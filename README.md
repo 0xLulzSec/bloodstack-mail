@@ -94,7 +94,14 @@ IDs and boundaries, so body content cannot predict the delimiter),
 and returns the server's final `250` text. `prepare_mime_random`
 is that send-path preparation; `prepare_mime`/`build_mime` stay
 deterministic for mocks and golden tests, and a caller-set
-`boundary`/`message_id` is honoured after validation.
+`boundary`/`message_id` is honoured after validation. The random
+boundary candidate is scanned against the whole message (bodies,
+subject, addresses, custom headers, attachment
+filename/type/Content-ID and attachment base64); a caller boundary
+occurring anywhere in the message is refused, so the only boundary
+strings in the rendered MIME are delimiters. Nested
+`multipart/mixed`/`multipart/alternative` levels use distinct
+`-mixed`/`-alt` boundaries.
 
 ## Configuration
 
@@ -110,13 +117,17 @@ deterministic for mocks and golden tests, and a caller-set
 | `auth` | `auto` | `auto` picks XOAUTH2/OAUTHBEARER when `oauth_token` is set and offered, else PLAIN, LOGIN, then CRAM-MD5; or force `plain`, `login`, `cram-md5`, `xoauth2`, `oauthbearer`, `none` |
 | `oauth_token` | empty | OAuth2 access token for XOAUTH2/OAUTHBEARER; obtaining/refreshing it is the caller's job, `username` is the mailbox address |
 | `dkim_domain` / `dkim_selector` / `dkim_private_key` | empty | set all three to DKIM-sign every message (see DKIM below) |
-| `dkim_algorithm` | from key | `rsa-sha256` or `ed25519-sha256` |
+| `dkim_algorithm` | from key | `rsa-sha256` or `ed25519-sha256` (recommended) |
+| `dkim_allow_nonconstant_time_rsa` | `false` | must be `true` to sign `rsa-sha256`: RSA signing is not constant-time (timing side channel) |
 | `dkim_canonicalization` | `relaxed/relaxed` | or `simple/simple`, or a mix |
 | `tls_server_name` | host | SNI **and the authenticated certificate identity** — setting it means trusting that name for `host` |
 | `tls_root_pem` | system roots | path to a PEM trust anchor file |
 | `connect_timeout_ms` | `10000` | bound on each connect attempt, per resolved address |
 | `read_timeout_ms` | `30000` | bound on waiting for the next chunk of a reply, and on the TLS handshake |
 | `write_timeout_ms` | `30000` | bound on waiting for a write to make progress |
+| `budget_wire_out_bytes` | `268435456` | aggregate session/batch wire-out budget (see MailBudget below); 1..1 GiB, 0 rejected |
+| `budget_wire_in_bytes` | `67108864` | aggregate session reply-byte budget |
+| `budget_stored_bytes` | `67108864` | aggregate rendered-MIME (held) byte budget |
 
 With `tls: "starttls"` the client refuses to continue when the server
 does not offer STARTTLS, and credentials are never sent on a connection
@@ -213,6 +224,51 @@ Build the wire format without sending:
 let mime = bloodstack_mail.build_mime(msg)   // Result<str, str>
 ```
 
+## Send outcomes and aggregate budget
+
+`send_outcome(config, msg)`, `smtp_send_outcome(session, msg)` and
+`send_many_outcomes(config, msgs)` return a typed `SendOutcome`
+instead of a bare string: `kind` is `accepted`, `rejected`,
+`not_sent` or `ambiguous`, with `stage`, `code`, `reply`,
+`message_id`, `retryable`, `accepted_rcpts`, `rejected_rcpts` and
+`cause`. The Message-ID is generated before DATA (when you left it
+empty) and returned in every variant. Failure before the DATA
+terminator starts is `not_sent` (safe to retry, reuse the same
+Message-ID); failure writing the terminator or reading the final
+reply (EOF, timeout, a partial `25` then close, garbage) is
+`ambiguous` -- the server may have accepted the message, so never
+retry blindly: reconcile by Message-ID first. A complete final
+reply is `accepted` (250) or `rejected` (4xx `retryable`, 5xx
+permanent; 552 is rejected, never ambiguous). There is no internal
+retry, ever; after `ambiguous` the session is dead
+(`session.alive == false`) and later batch messages are
+`not_sent` at stage `connect` with their own Message-IDs, in
+order. One refused recipient fails the whole message (no partial
+send); the outcome lists who was accepted before the refusal.
+Legacy `send`/`smtp_send`/`send_many` remain as lossy wrappers:
+an ambiguous outcome becomes an `ambiguous: ... message_id=...`
+error naming the ID. `retryable` is false for validation/config
+`not_sent` outcomes (retrying the identical message can never
+succeed) and true for transport/budget ones.
+
+Per-item caps (25 MiB message, 1000 recipients, ...) are joined by
+an aggregate `MailBudget`: one session/batch charges `wire_out`,
+`wire_in` (reply bytes) and `stored` (rendered MIME held) against
+finite limits (`budget_*_bytes` above; 0 never means unlimited,
+ceiling 1 GiB). Charges are checked before bytes are sent or
+held, overflow-safely; exceeding the budget before DATA is a
+`not_sent` outcome at stage `budget` with a
+`budget: LimitExceeded(stage=..., counter=..., limit=..., used=..., amount=...)`
+cause and zero DATA bytes sent -- so `send_many` cannot send 1000
+near-cap messages over one session. `mail_budget_check_batch`
+preflights a batch's estimated aggregate before connecting.
+IMAP sessions carry the same aggregate for response bytes
+(`budget_wire_in_bytes`/`budget_stored_bytes` on `ImapConfig`),
+a literal declared over budget is refused from its header line
+before the payload is waited for, and one IMAP response must
+complete within `response_deadline_ms` (default 600000) however
+slowly it trickles.
+
 ## Many messages, one connection
 
 `send` opens a fresh connection per message. For batches, open a
@@ -269,8 +325,12 @@ Publish `record` as the TXT value at
 DKIM-Signature against a `p=` public key (base64 SPKI for RSA,
 base64 raw key for Ed25519); DNS lookup and DMARC alignment are
 the caller's job. The RSA private operation is a pure-Blood
-Montgomery modexp — correct, but not constant-time, so do not
-sign with a key whose use an attacker can time precisely. For
+Montgomery modexp — correct, but not constant-time, so RSA
+signing is refused unless `allow_nonconstant_time_rsa: true`
+(`dkim_allow_nonconstant_time_rsa` in the SMTP config)
+acknowledges the timing side channel; ed25519-sha256 is the
+recommended default and is not gated, and neither is RSA
+verification (public key). For
 `dkim_verify` is strict about message shape: bare CR/LF,
 malformed header lines, a leading continuation, whitespace
 before a header colon, and multiple `From` headers are
@@ -280,8 +340,9 @@ one `@` inside `d=`, and `aligned_from` parses the From
 addr-spec (a quoted display name cannot fake alignment). A
 `b=` tag folded onto its own line verifies like the one-line
 form. For receiver compatibility, dual-signing (one RSA selector, one
-Ed25519 selector) is the usual deployment; call `dkim_sign` twice
-or send with one algorithm configured.
+Ed25519 selector) is the usual deployment — with the RSA
+not-constant-time timing risk above, acknowledged explicitly;
+call `dkim_sign` twice or send with one algorithm configured.
 
 ## Reading mail (IMAP)
 
@@ -437,7 +498,8 @@ pair.
   canonicalization; no rsa-sha1 (deprecated by RFC 8301), no `l=`
   body-length tag, no `z=` copied headers, and verification checks
   one signature against a caller-supplied key — no DNS lookup or
-  DMARC evaluation. The RSA private operation is not constant-time.
+  DMARC evaluation. The RSA private operation is not constant-time;
+  RSA signing requires the explicit acknowledgement above.
   No S/MIME or PGP.
 - IMAP covers LOGIN, AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5),
   CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and UID SEARCH, FETCH
@@ -447,8 +509,11 @@ pair.
   SUBSCRIBE/UNSUBSCRIBE, STATUS, CLOSE, IDLE, NOOP, and LOGOUT.
   There is no CONDSTORE/QRESYNC, SORT/THREAD, quota, ACL, or
   partial FETCH (`BODY[]<offset.count>`); `imap_idle` waits for a
-  caller-chosen number of seconds and returns the untagged updates
-  it collected, so long-lived watching is a loop of IDLE calls.
+  caller-chosen number of seconds (wall-clock deadline) and returns
+  the untagged updates it collected (capped at 10000 updates /
+  1 MiB, charged to the session budget), so long-lived watching is
+  a loop of IDLE calls. A `* BYE` or a closed connection mid-IDLE
+  is terminal: it returns promptly with the session dead.
 - Message text is handled as UTF-8 strings, and one IMAP response
   is capped at 64 MiB; binary or very large messages are out of
   scope for FETCH.
@@ -462,7 +527,8 @@ pair.
   (`allow_password_fallback` opts in). PREAUTH sessions are not
   treated as the configured user unless `allow_preauth` is set.
 - Errors carry a category prefix (`config:`, `protocol:`,
-  `auth:`, `tls:`, `budget:`, `validation:`, `transport:`);
+  `auth:`, `tls:`, `budget:`, `validation:`, `transport:`,
+  `ambiguous:`);
   `mail_error_category` extracts it (every error this package
   returns carries one), `classify_smtp_code` /
   `classify_imap_failure` /
@@ -471,8 +537,10 @@ pair.
   derives a retry-stable Message-ID from an idempotency key.
   There is no persistent outbox/queue in this package.
 - DKIM `dkim_verify` checks one signature; use
-  `dkim_verify_detailed` for domain/selector/identity, relaxed
-  From alignment and expiry. Duplicate tags and `l=` are refused,
+  `dkim_verify_detailed` for domain/selector/identity, strict
+  From alignment (`aligned_from`: From domain equals `d=`
+  exactly; no public-suffix list, so relaxed alignment is the
+  caller's PSL check) and expiry. Duplicate tags and `l=` are refused,
   all signed singleton headers are oversigned, RSA signing needs
   >= 2048 bits. No SPF/DMARC evaluation or DNS lookup.
 - SMTP AUTH runs only when the server advertised the mechanism in
@@ -488,7 +556,7 @@ pair.
 
 ```bash
 blood check
-blood test    # 106 tests, including deterministic SMTP/IMAP parser
+blood test    # 128 tests, including deterministic SMTP/IMAP parser
               # fuzz and reply/message budget caps (fuzz_tests.blood);
               # the live tests are env-gated, see tests.blood
 cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues

@@ -27,6 +27,11 @@ pub struct DkimConfig {
     // List "from" one extra time so a second From header added
     // in transit breaks the signature.
     oversign_from: bool = true,
+    // Explicit acknowledgement that RSA signing here is NOT
+    // constant-time (Montgomery modexp; timing side channel).
+    // Required to sign rsa-sha256; ed25519-sha256 (recommended
+    // default) and RSA verify (public key) are not gated.
+    allow_nonconstant_time_rsa: bool = false,
 }
 
 // Append a whole string to a byte buffer. Byte-at-a-time loops
@@ -1152,6 +1157,9 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
+    if algo == "rsa-sha256" && !config.allow_nonconstant_time_rsa {
+        return .Err("validation: DKIM RSA signing is not constant-time (timing side channel); set allow_nonconstant_time_rsa to acknowledge, or sign ed25519-sha256 instead")
+    }
     let (header_mode, body_mode) = match split_canon(config.canonicalization) {
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
@@ -1290,8 +1298,10 @@ pub struct DkimVerifyResult {
     domain: str = "",
     selector: str = "",
     identity: str = "",
-    // True when the From header domain equals d= or is a
-    // subdomain of it (relaxed alignment). Ok(true) from
+    // True only when the From header domain equals d= exactly
+    // (strict alignment, wave24 hh13: no PSL in this package, so
+    // the relaxed two-label heuristic must never be the default
+    // -- victim.co.uk vs attacker.co.uk would align). Ok(true) from
     // dkim_verify alone never proves the From is authentic:
     // check this (and expiry) or use DMARC evaluation.
     aligned_from: bool = false,
@@ -1340,17 +1350,26 @@ fn dkim_parse_u64_tag(tags: Vec<(str, str)>, name: str) -> Result<u64, str> {
     try { .Ok(std.num.parse_u64(v)?) } catch { _ => .Err("validation: DKIM ${name}= is not a number") }
 }
 
+fn strip_one_trailing_dot(d: str) -> str {
+    if d.len() > 1 && d.ends_with(".") {
+        return d[0..d.len() - 1].clone()
+    }
+    d.clone()
+}
+
 // DMARC DKIM alignment (RFC 7489): strict requires the From
-// domain to equal d= exactly; relaxed requires a shared
-// organizational domain, approximated here as the last two
-// labels. There is no public-suffix list in this package, so
-// relaxed alignment is wrong for multi-label public suffixes
-// (d=co.uk vs From evil.co.uk): callers under such suffixes
-// must use strict mode or their own PSL check. Invalid domains
-// never align.
+// domain to equal d= exactly (one trailing root dot is the same
+// domain). strict=false is a HEURISTIC-UNSAFE approximation of
+// relaxed alignment as the last two labels: there is no
+// public-suffix list in this package, so it aligns different
+// organizations under multi-label suffixes (victim.co.uk vs
+// attacker.co.uk, tenant.github.io pairs). It is never used by
+// dkim_verify_detailed (aligned_from is strict); callers who
+// need relaxed must bring their own PSL organizational-domain
+// check. Invalid domains never align.
 pub fn dmarc_dkim_aligned(from_domain: str, dkim_domain: str, strict: bool) -> bool {
-    let from_d = lower(from_domain.trim())
-    let dkim_d = lower(dkim_domain.trim())
+    let from_d = strip_one_trailing_dot(lower(from_domain.trim()))
+    let dkim_d = strip_one_trailing_dot(lower(dkim_domain.trim()))
     if !dkim_domain_ok(from_d) || !dkim_domain_ok(dkim_d) { return false }
     if strict { return from_d == dkim_d }
     let from_labels = from_d.split(".")
@@ -1471,7 +1490,7 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
         valid: false, domain: domain.clone(), selector: selector.clone(),
         identity: identity.clone(), aligned_from: false, expired: false,
     }
-    // Relaxed From alignment against d=. The address is
+    // Strict From alignment against d= (see aligned_from). The address is
     // parsed, not scanned for the first "@": a display name
     // like "\"x@example.com\" <ana@evil.com>" must not align
     // on the quoted text. An unparseable From never aligns.
@@ -1485,7 +1504,7 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
                     let at = find_opt(addr.email, "@", 0)
                     if at is .Some(i) {
                         let from_domain = lower(addr.email[i + 1..addr.email.len()].clone())
-                        if dmarc_dkim_aligned(from_domain, domain, false) {
+                        if dmarc_dkim_aligned(from_domain, domain, true) {
                             result.aligned_from = true
                         }
                     }

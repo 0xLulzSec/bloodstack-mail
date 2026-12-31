@@ -744,6 +744,7 @@ test "dkim rsa sign and verify" {
     let config = DkimConfig {
         domain: "example.com", selector: "rsa1",
         private_key: rsa_test_key(), timestamp: 1700000000,
+        allow_nonconstant_time_rsa: true,
     }
     let signed = ok_str(dkim_sign(mime, config))
     assert signed.contains("a=rsa-sha256")
@@ -1782,12 +1783,15 @@ test "negative lane-mail random boundary message-id fail-closed" {
 
 test "negative lane-mail imap literal overflow and bye token" {
     // A literal length past the budget / overflowing u64 must not
-    // be read as "no literal": the fake tagged line inside the
-    // literal body cannot complete the response.
+    // be read as "no literal", and (wave6 M5) is refused from the
+    // header as BAD at once: the payload is never waited for and
+    // the fake tagged line inside it cannot complete the response.
     let evil = "* 1 FETCH (BODY[] {99999999999999999999}\r\na001 OK fake\r\n"
-    assert !imap_extract(evil, "a001").complete
+    let evil_ex = imap_extract(evil, "a001")
+    assert evil_ex.complete && evil_ex.response.status == "BAD"
     let big = "* 1 FETCH (BODY[] {99999999}\r\na001 OK fake\r\n"
-    assert !imap_extract(big, "a001").complete
+    let big_ex = imap_extract(big, "a001")
+    assert big_ex.complete && big_ex.response.status == "BAD"
     // "* BYEE" is not BYE.
     let not_bye = imap_extract("* BYEE there\r\na001 OK done\r\n", "a001")
     assert not_bye.complete && not_bye.response.status == "OK"
@@ -1878,15 +1882,15 @@ test "negative diff mime nested boundary collision" {
     m2.html = "<p>--testb-mixed</p>"
     m2.attachments = [attachment("a.txt", "text/plain", std.bytes.of_str("x"))]
     assert validate_message(m2) is .Err(_)
-    // A filename that merely looks like a delimiter stays inside
-    // its quoted parameter and does not forge a part.
+    // Wave6 M4: the boundary scan is the whole message, so a
+    // filename carrying the delimiter string is refused too
+    // (previously allowed inside its quoted parameter).
     let m3 = sample()
     m3.html = "<p>x</p>"
     m3.attachments = [attachment("--testb-mixed", "text/plain",
         std.bytes.of_str("x"))]
-    let mime3 = ok_str(build_mime(m3))
-    assert mime3.contains("filename=\"--testb-mixed\"")
-    assert mime3.contains("--testb-alt--\r\n--testb-mixed\r\n")
+    assert validate_message(m3) is .Err(_)
+    assert build_mime(m3) is .Err(_)
 }
 
 test "negative diff smtp builders and unsolicited reply desync" {
@@ -2064,6 +2068,7 @@ test "negative diff dkim long signature header folds" {
     let cfg = DkimConfig {
         domain: "example.com", selector: "rsa1",
         private_key: rsa_test_key(), timestamp: 1700000000,
+        allow_nonconstant_time_rsa: true,
         headers: names, oversign_from: false,
     }
     let signed = ok_str(dkim_sign(mime, cfg))
@@ -2464,4 +2469,586 @@ test "audit utf8 dkim imap smtp rsa oversign" {
     assert match dkim_verify(signed, public) { .Ok(v) => v, .Err(_) => false }
     let injected = signed.replace("Subject: Hello", "Subject: Hello\r\nSubject: Forged")
     assert match dkim_verify(injected, public) { .Ok(v) => !v, .Err(_) => false }
+}
+
+// ---------- wave6 M1-M3 / z21 C01-C03 ----------
+test "wave6 smtp_extra_data_pending_before_starttls_rejected" {
+    // 0xC3 = lone UTF-8 lead byte left in conn.pending after the
+    // STARTTLS reply: must be rejected before ClientHello, exactly
+    // like decoded extra data in conn.buffer.
+    assert assert_no_pre_tls_leftover("", [195u8]) is .Err(_)
+    assert assert_no_pre_tls_leftover("250 fake\r\n", []) is .Err(_)
+    assert assert_no_pre_tls_leftover("250 fake\r\n", [195u8]) is .Err(_)
+    assert assert_no_pre_tls_leftover("", []) is .Ok(_)
+}
+test "wave6 imap_extra_data_pending_before_starttls_rejected" {
+    assert assert_no_pre_tls_leftover("", [226u8, 130u8]) is .Err(_)
+    // utf8_split_within_reply_still_works: a scalar split inside a
+    // reply line, completed by the next chunk, is not leftover.
+    let first = transport_decode_chunk([], [104u8, 195u8])
+    let pending = match first { .Ok((_, rest)) => rest, .Err(_) => [] }
+    assert pending.len() == 1
+    let second = transport_decode_chunk(pending, [169u8, 33u8])
+    assert match second { .Ok((text, rest)) => text == "é!" && rest.is_empty(), .Err(_) => false }
+}
+test "wave6 imap_empty_capabilities_auth_rejected" {
+    // Empty/unknown capabilities: no mechanism is allowed, so no
+    // credential byte is ever sent (gate runs before any write).
+    assert imap_auth_capability_gate([], "XOAUTH2", true) is .Err(_)
+    assert imap_auth_capability_gate([], "OAUTHBEARER", true) is .Err(_)
+    assert imap_auth_capability_gate([], "CRAM-MD5", true) is .Err(_)
+    assert imap_auth_capability_gate([], "LOGIN", true) is .Err(_)
+    assert imap_auth_capability_gate([], "LOGIN", false) is .Err(_)
+    // Known capabilities without the mechanism: still refused.
+    assert imap_auth_capability_gate(["IMAP4rev1"], "XOAUTH2", true) is .Err(_)
+    assert imap_auth_capability_gate(["AUTH=PLAIN"], "CRAM-MD5", true) is .Err(_)
+    // Advertised mechanism / known caps for LOGIN: allowed.
+    assert imap_auth_capability_gate(["IMAP4rev1", "AUTH=XOAUTH2"], "XOAUTH2", true) is .Ok(_)
+    assert imap_auth_capability_gate(["IMAP4rev1"], "LOGIN", true) is .Ok(_)
+    // LOGINDISABLED regression: blocks LOGIN only when unencrypted.
+    assert imap_auth_capability_gate(["IMAP4rev1", "LOGINDISABLED"], "LOGIN", false) is .Err(_)
+    assert imap_auth_capability_gate(["IMAP4rev1", "LOGINDISABLED"], "LOGIN", true) is .Ok(_)
+}
+test "wave6 dkim_rsa_sign_requires_nonconstant_time_ack" {
+    let mime = ok_str(build_mime(sample()))
+    let no_ack = DkimConfig {
+        domain: "example.com", selector: "rsa1",
+        private_key: rsa_test_key(), timestamp: 1700000000,
+    }
+    let refused = dkim_sign(mime.clone(), no_ack)
+    assert refused is .Err(_)
+    assert match refused { .Err(m) => m.contains("not constant-time"), .Ok(_) => false }
+    let ack = DkimConfig {
+        domain: "example.com", selector: "rsa1",
+        private_key: rsa_test_key(), timestamp: 1700000000,
+        allow_nonconstant_time_rsa: true,
+    }
+    assert ok_str(dkim_sign(mime.clone(), ack)).contains("a=rsa-sha256")
+    // dkim_ed25519_sign_ungated + dkim_rsa_verify_ungated.
+    let ed = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    assert ok_str(dkim_sign(mime, ed)).contains("a=ed25519-sha256")
+}
+
+// ---------- wave6 M4-M6 + M8a minimum ----------
+test "wave6 mime_boundary_random_full_scan" {
+    // Caller boundary occurring only in a filename, a custom
+    // header, the subject, or attachment base64 is refused:
+    // the scan is the whole message, not just text/html.
+    let by_name = sample()
+    by_name.boundary = "evilb".clone()
+    by_name.attachments = [attachment("evilb-mixed.txt", "text/plain", std.bytes.of_str("x"))]
+    assert validate_message(by_name) is .Err(_)
+    let by_header = sample()
+    by_header.boundary = "evilb".clone()
+    by_header.headers = [("X-Test", "see evilb-alt here")]
+    assert validate_message(by_header) is .Err(_)
+    let by_subject = sample()
+    by_subject.boundary = "evilb".clone()
+    by_subject.subject = "evilb-mixed".clone()
+    assert validate_message(by_subject) is .Err(_)
+    // "aGVsbG8" is base64("hello"): a plain-alphanumeric caller
+    // boundary can occur inside attachment data.
+    let by_data = sample()
+    by_data.boundary = "aGVsbG8".clone()
+    by_data.attachments = [attachment("n.txt", "text/plain", std.bytes.of_str("hello world hello"))]
+    assert boundary_in_message(by_data, "aGVsbG8-mixed") == false
+    assert boundary_in_message(by_data, "aGVsbG8")
+    // Caller boundary clean everywhere: kept deterministically.
+    let clean = sample()
+    clean.html = "<p>Hi</p>".clone()
+    clean.attachments = [attachment("n.txt", "text/plain", std.bytes.of_str("x"))]
+    let mime = ok_str(build_mime(clean))
+    assert mime.contains("boundary=\"testb-mixed\"")
+    assert mime.contains("boundary=\"testb-alt\"")
+    // Nested levels are distinct and shape is RFC 2046.
+    assert is_valid_boundary("=_bloodstack_mail_0123456789abcdef0123456789abcdef0123")
+    assert !is_valid_boundary("has space")
+}
+
+test "wave6 mail_budget_aggregate_overflow_zero" {
+    let budget = MailBudget { wire_out_limit: 1000, wire_in_limit: 100, stored_limit: 500 }
+    let b1 = match mail_budget_charge(budget, "wire_out", "data", 600) {
+        .Ok(v) => v, .Err(_) => MailBudget {},
+    }
+    assert b1.wire_out_used == 600
+    assert mail_budget_remaining(b1, "wire_out") == 400
+    // Aggregate: second charge crosses although each is under cap.
+    assert mail_budget_charge(b1, "wire_out", "data", 401) is .Err(m)
+        && m.contains("LimitExceeded") && m.contains("stage=data")
+    assert mail_budget_charge(b1, "wire_out", "data", 400) is .Ok(_)
+    // Overflow: huge amount near limit refuses, never wraps.
+    assert mail_budget_charge(b1, "stored", "prepare", 9999999999999999999) is .Err(_)
+    assert mail_budget_charge(budget, "bogus", "x", 1) is .Err(_)
+    // Zero / over-ceiling config budgets are rejected.
+    assert validate_config(Config { host: "127.0.0.1", tls: "plain", auth: "none",
+        budget_wire_out_bytes: 0 }) is .Err(_)
+    assert validate_config(Config { host: "127.0.0.1", tls: "plain", auth: "none",
+        budget_stored_bytes: 1073741825 }) is .Err(_)
+    assert validate_imap_config(ImapConfig { host: "127.0.0.1", tls: "plain",
+        budget_wire_in_bytes: 0 }) is .Err(_)
+    assert validate_imap_config(ImapConfig { host: "127.0.0.1", tls: "plain",
+        response_deadline_ms: 0 }) is .Err(_)
+    // Batch aggregate: each message under per-message cap, batch over.
+    let cfg = Config { host: "127.0.0.1", tls: "plain", auth: "none",
+        budget_stored_bytes: 3000, budget_wire_out_bytes: 100000 }
+    assert mail_budget_check_batch(cfg, [sample()]) is .Ok(_)
+    assert mail_budget_check_batch(cfg, [sample(), sample(), sample()]) is .Err(m)
+        && m.contains("LimitExceeded")
+    // IMAP literal declared over budget + explicit deadline cap.
+    assert imap_literal_over_budget(67108865, MailBudget {})
+    assert !imap_literal_over_budget(100, MailBudget {})
+    assert imap_response_deadline_ms(30000) == 600000
+    assert imap_response_deadline_ms(1000) == 20000
+    assert imap_response_deadline_ms(600000) == 600000
+    assert imap_response_deadline_ms(0) == 600000
+}
+
+test "wave6 send_outcome_data_ambiguous_matrix" {
+    let id = "<wave6@example.com>"
+    let rcpts: Vec<str> = ["budi@example.com"]
+    // EOF before terminator: NotSent, retryable, ID returned.
+    let before = classify_data_outcome(false, 0, "", "transport: closed", id, rcpts)
+    assert before.kind == "not_sent" && before.message_id == id && before.retryable
+    // EOF / partial final reply / timeout after terminator: Ambiguous.
+    let after = classify_data_outcome(true, 0, "", "transport: closed", id, rcpts)
+    assert after.kind == "ambiguous" && after.message_id == id && !after.retryable
+    assert after.accepted_rcpts.len() == 1
+    let partial = classify_data_outcome(true, 0, "", "transport: closed while reading final DATA reply", id, rcpts)
+    assert partial.kind == "ambiguous"
+    // Complete final replies: 250 accepted, 552 rejected permanent,
+    // 421/450 rejected retryable -- none of them ambiguous.
+    assert classify_data_outcome(true, 250, "queued", "", id, rcpts).kind == "accepted"
+    let perm = classify_data_outcome(true, 552, "too big", "", id, rcpts)
+    assert perm.kind == "rejected" && !perm.retryable && perm.code == 552
+    let temp = classify_data_outcome(true, 450, "later", "", id, rcpts)
+    assert temp.kind == "rejected" && temp.retryable
+    // Unexpected complete code after terminator: ambiguous, not a guess.
+    assert classify_data_outcome(true, 354, "again", "", id, rcpts).kind == "ambiguous"
+    // Legacy wrapper: ambiguous Err names the ID and the category.
+    let wrapped = send_outcome_result(after)
+    assert wrapped is .Err(m) && m.contains("message_id=<wave6@example.com>")
+        && m.contains("do not retry blindly") && mail_error_category(m) == "ambiguous"
+    assert send_outcome_result(classify_data_outcome(true, 250, "queued", "", id, rcpts))
+        is .Ok(v) && v == "queued"
+    // Budget refusal before DATA is NotSent with the ID.
+    let budget_out = send_outcome_not_sent("budget", id,
+        "budget: LimitExceeded(stage=data, counter=wire_out, limit=1, used=1, amount=2)", [], [])
+    assert budget_out.kind == "not_sent" && budget_out.stage == "budget"
+}
+
+test "wave6 m8a_reply_grammar_minimum" {
+    // Mixed codes, garbage first, four-digit code, bare LF,
+    // empty line, and a second reply are all protocol errors;
+    // a complete final reply is exactly one reply.
+    assert parse_reply("250-a\r\n251 b\r\n") is .Err(_)
+    assert parse_reply("garbage\r\n250 ok\r\n") is .Err(_)
+    assert parse_reply("2500 ok\r\n") is .Err(_)
+    assert parse_reply("250 ok\n") is .Err(_)
+    assert parse_reply("250-a\r\n\r\n250 b\r\n") is .Err(_)
+    assert parse_reply("250 ok\r\n421 closing\r\n") is .Err(_)
+    assert parse_reply("25\r\n") is .Err(_)
+    assert parse_reply("250-a\r\n250 b\r\n") is .Ok(r) && r.code == 250
+    // Second 421 is left buffered (unsolicited), never swallowed
+    // into the first reply.
+    let buf = "250 ok\r\n421 closing\r\n"
+    let end = smtp_reply_end(buf) ?? 0
+    assert buf[end..buf.len()] == "421 closing\r\n"
+    assert smtp_unsolicited_data(buf[end..buf.len()].clone())
+    // Chunking invariance: no proper prefix without the final
+    // CRLF completes the reply; the whole transcript parses once.
+    let wire = "250-localhost\r\n250 AUTH PLAIN\r\n"
+    let i: u64 = 0
+    loop {
+        if i >= wire.len() { break }
+        assert smtp_reply_end(wire[0..i].clone()) is .None
+        i = i + 1
+    }
+    assert parse_reply(wire) is .Ok(r) && r.code == 250
+    // AUTH LOGIN prompts: strict order, unknown/empty/bad refused
+    // before any password.
+    assert login_prompt_ok(base64_text("Username:"), false)
+    assert login_prompt_ok(base64_text("Password:"), true)
+    assert !login_prompt_ok(base64_text("Password:"), false)
+    assert !login_prompt_ok(base64_text("Username:"), true)
+    assert !login_prompt_ok(base64_text("Who goes there?"), false)
+    assert !login_prompt_ok("", false)
+    assert !login_prompt_ok("!!!not-base64!!!", true)
+    // IMAP terminal grammar: BYE/BAD/wrong-tag/continuation.
+    assert imap_extract("* BYE closing\r\n", "a001").response.status == "BYE"
+    assert imap_extract("a001 BAD nope\r\n", "a001").response.status == "BAD"
+    assert imap_extract("a999 OK stale\r\n", "a001").response.status == "BAD"
+    assert imap_extract("+ ready\r\n", "a001").response.status == "+"
+    // Literal declared over budget: BAD from the header, complete
+    // at once, payload never waited for.
+    let big = imap_extract("* 1 FETCH (BODY[] {99999999}\r\n", "a001")
+    assert big.complete && big.response.status == "BAD"
+        && big.response.text.contains("budget")
+}
+
+test "wave6 live send outcome cut points (env gated)" {
+    // Against a local cut-point server (examples/mock_smtp.py or a
+    // scripted variant): MAIL_TEST_OUTCOME_KIND is the expected
+    // first outcome kind; after ambiguous the session is dead and
+    // the next send is not_sent/connect with its own Message-ID.
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_HOST") ?? ""
+        let want: str = std.sys.Env.var("MAIL_TEST_OUTCOME_KIND") ?? ""
+        if !host.is_empty() && !want.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_PORT") ?? "2525"
+            let config = Config {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 2525 },
+                helo: "example.com", tls: "plain", auth: "none",
+                read_timeout_ms: 5000, write_timeout_ms: 5000,
+            }
+            let msg = sample()
+            msg.message_id = ""
+            msg.boundary = ""
+            msg.html = "<p>Hi</p>"
+            let session = match smtp_connect(config) {
+                .Ok(v) => v,
+                .Err(m) => { assert m.is_empty(); return },
+            }
+            let (s1, o1) = smtp_send_outcome(move session, msg.clone())
+            assert o1.kind == want
+            assert !o1.message_id.is_empty()
+            if want == "ambiguous" {
+                assert !s1.alive
+                let (s2, o2) = smtp_send_outcome(move s1, msg.clone())
+                assert o2.kind == "not_sent" && o2.stage == "connect"
+                assert !o2.message_id.is_empty() && o2.message_id != o1.message_id
+                smtp_close(move s2)
+            } else {
+                smtp_close(move s1)
+            }
+        }
+    }
+}
+
+test "negative diff2 boundary rendered filename forms" {
+    // safe_filename flattens "/" to "_": the raw filename does not
+    // contain the delimiter, the rendered one does. The scan must
+    // cover rendered forms, not only raw fields.
+    let msg = sample()
+    msg.boundary = "a_b".clone()
+    msg.attachments = [attachment("a/b-alt.txt", "text/plain", [104u8, 105])]
+    assert boundary_in_message(msg, "a_b-alt")
+    assert build_mime(msg) is .Err(_)
+    // RFC 2231 percent-encoding creates the delimiter substring:
+    // raw "xé-alt.txt" has no "A9-alt", filename*=...%C3%A9-alt does.
+    let msg2 = sample()
+    msg2.boundary = "A9".clone()
+    msg2.attachments = [attachment("xé-alt.txt", "text/plain", [104u8, 105])]
+    assert boundary_in_message(msg2, "A9-alt")
+    assert build_mime(msg2) is .Err(_)
+    // ASCII fallback replaces non-ASCII with "_".
+    let msg3 = sample()
+    msg3.boundary = "_".clone()
+    msg3.attachments = [attachment("é-alt.txt", "text/plain", [104u8, 105])]
+    assert build_mime(msg3) is .Err(_)
+    // Clean rendered forms still build.
+    let msg4 = sample()
+    msg4.attachments = [attachment("a/b.txt", "text/plain", [104u8, 105])]
+    assert build_mime(msg4) is .Ok(_)
+}
+
+test "negative diff2 outcome residual classification" {
+    let id = "<diff2@example.com>"
+    let rcpts: Vec<str> = ["budi@example.com"]
+    // No terminator started: a stray complete code can never make
+    // the outcome Accepted/Rejected -- the message was not sent.
+    let stray_ok = classify_data_outcome(false, 250, "queued", "transport: closed", id, rcpts)
+    assert stray_ok.kind == "not_sent" && stray_ok.message_id == id
+    let stray_perm = classify_data_outcome(false, 552, "too big", "transport: closed", id, rcpts)
+    assert stray_perm.kind == "not_sent"
+    // Validation/config refusals are permanent for this message:
+    // retrying the identical message can never succeed.
+    assert !send_outcome_not_sent("validation", id,
+        "validation: invalid To address: nope", [], []).retryable
+    assert !send_outcome_not_sent("prepare", id,
+        "config: DKIM needs dkim_domain, dkim_selector and dkim_private_key together", [], []).retryable
+    // Transport/budget not_sent stays retryable (new session/later).
+    assert send_outcome_not_sent("connect", id,
+        "transport: smtp session is closed", [], []).retryable
+    assert send_outcome_not_sent("budget", id,
+        "budget: LimitExceeded(stage=data, counter=wire_out, limit=1, used=1, amount=2)", [], []).retryable
+    // A forged/unknown kind is a protocol error, never silently
+    // read as not_sent by the legacy wrapper.
+    let forged = SendOutcome { kind: "sent-ish".clone(), message_id: id.clone() }
+    assert send_outcome_result(forged) is .Err(m)
+        && m.contains("unknown outcome kind")
+}
+
+test "negative diff2 idle bye eof terminal (env gated)" {
+    // Scripted server: greeting with IDLE, LOGIN ok, then on IDLE
+    // sends "+ idling", "* BYE closing" and closes. IDLE must
+    // return promptly (not poll to its 30s deadline), Err naming
+    // BYE, session dead. MAIL_TEST_IDLE_BYE_HOST/PORT gate it.
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_IDLE_BYE_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_IDLE_BYE_PORT") ?? "10144"
+            let config = ImapConfig {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 10144 },
+                username: "ana@example.com",
+                password: "secret",
+                tls: "plain",
+                auth: "login",
+            }
+            let session = match imap_connect_login(config) {
+                .Ok(v) => v,
+                .Err(m) => { assert m.is_empty(); return },
+            }
+            let start_ns = std.sys.Clock.wall().ns
+            let (back, idle_r) = imap_idle(move session, 30)
+            let elapsed_ms = (std.sys.Clock.wall().ns - start_ns) / 1000000
+            let was_alive = back.alive
+            imap_close(move back)
+            assert elapsed_ms < 10000
+            assert !was_alive
+            assert idle_r is .Err(m) && m.contains("BYE")
+        }
+    }
+}
+
+test "negative diff2 idle normal deadline (env gated)" {
+    // Scripted server: IDLE continuation, one EXISTS update, then
+    // waits for DONE and completes tagged OK. A 1s IDLE returns
+    // the update, session alive, after roughly the deadline --
+    // not instantly, not at a poll-count shortcut.
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_IDLE_OK_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_IDLE_OK_PORT") ?? "10147"
+            let config = ImapConfig {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 10147 },
+                username: "ana@example.com",
+                password: "secret",
+                tls: "plain",
+                auth: "login",
+            }
+            let session = match imap_connect_login(config) {
+                .Ok(v) => v,
+                .Err(m) => { assert m.is_empty(); return },
+            }
+            let start_ns = std.sys.Clock.wall().ns
+            let (back, idle_r) = imap_idle(move session, 1)
+            let elapsed_ms = (std.sys.Clock.wall().ns - start_ns) / 1000000
+            let was_alive = back.alive
+            imap_close(move back)
+            assert was_alive
+            assert elapsed_ms >= 800 && elapsed_ms < 10000
+            assert idle_r is .Ok(updates) && updates.len() == 1
+                && updates[0].contains("EXISTS")
+        }
+    }
+}
+
+test "negative diff3 idle bye spellings and multi literal extract" {
+    // Malformed BYE spellings are terminal, not untagged updates:
+    // collecting one would IDLE/wait on a closing connection.
+    assert imap_extract("* BYE\tclosing\r\n+ idling\r\n", "a001").response.status == "BYE"
+    assert imap_extract("*  BYE closing\r\n+ idling\r\n", "a001").response.status == "BYE"
+    assert imap_extract("* bye closing\r\n", "a001").response.status == "BYE"
+    // A BYE-shaped line inside a literal is message text, and a
+    // two-literal FETCH line parses whole (the IDLE poll drain
+    // mirrors this literal-by-literal scan).
+    let wire = "* 1 FETCH (BODY[HEADER] {13}\r\n* BYE fake\r\n BODY[TEXT] {5}\r\nhello)\r\na001 OK done\r\n"
+    let ex = imap_extract(wire, "a001")
+    assert ex.complete && ex.response.status == "OK"
+    assert ex.response.lines.len() == 2
+    // Over-budget literal declaration is refused from the header.
+    let huge = imap_extract("* 1 FETCH (BODY[] {99999999}\r\n", "a001")
+    assert huge.complete && huge.response.status == "BAD"
+}
+
+test "negative diff3 outcome forged kind code and crlf" {
+    let id = "<diff3@example.com>"
+    // Constructors enforce the documented invariant: Accepted is
+    // exactly 250, Rejected exactly 4xx/5xx, anything else is
+    // Ambiguous -- a refused message can never read as sent.
+    let forged_acc = send_outcome_accepted(Reply { code: 552, text: "too big".clone() }, id, [])
+    assert forged_acc.kind == "rejected" && !forged_acc.retryable
+    assert send_outcome_result(forged_acc) is .Err(_)
+    let forged_rej = send_outcome_rejected("data_final", Reply { code: 250, text: "ok".clone() }, id, [], [])
+    assert forged_rej.kind == "accepted"
+    let odd = send_outcome_rejected("data_final", Reply { code: 354, text: "go".clone() }, id, [], [])
+    assert odd.kind == "ambiguous" && !odd.retryable
+    // Struct-literal outcomes contradicting their kind are a
+    // protocol error in the legacy wrapper, never face value.
+    let literal_acc = SendOutcome { kind: "accepted".clone(), code: 552, message_id: id.clone() }
+    assert send_outcome_result(literal_acc) is .Err(m) && m.contains("inconsistent")
+    let literal_ns = SendOutcome { kind: "not_sent".clone(), code: 250, message_id: id.clone() }
+    assert send_outcome_result(literal_ns) is .Err(m) && m.contains("inconsistent")
+    // Stage/message_id/cause cannot inject a second log line.
+    let inj = SendOutcome { kind: "ambiguous".clone(), stage: "data\r\nInjected: 1".clone(), message_id: "<x@example.com>\r\nInjected: 2".clone(), cause: "boom\r\nInjected: 3".clone() }
+    assert match send_outcome_result(inj) { .Err(m) => !m.contains("\r") && !m.contains("\n"), .Ok(_) => false }
+    // Legitimate outcomes are unchanged.
+    assert send_outcome_result(send_outcome_accepted(Reply { code: 250, text: "queued".clone() }, id, [])) is .Ok(v) && v == "queued"
+    assert send_outcome_rejected("RCPT TO", Reply { code: 421, text: "later".clone() }, id, [], []).retryable
+}
+
+test "negative diff3 envelope group marker not a mailbox" {
+    // Group start (mailbox=group name, host=NIL) and end markers
+    // are not recipients; only the member mailbox survives.
+    let env = imap_parse_envelope("* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((NIL NIL \"group\" NIL) (\"Ana\" NIL \"ana\" \"example.com\") (NIL NIL NIL NIL)) NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))")
+    assert env.from == "\"Ana\" <ana@example.com>"
+    let hostless = imap_parse_envelope("* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((NIL NIL \"ana\" NIL)) NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))")
+    assert hostless.from.is_empty()
+}
+
+test "negative diff3 mock envelope duplicate rcpt once" {
+    // Same mailbox in To and Bcc (any case) gets one RCPT TO in
+    // the mock dialogue; the real path shares envelope_recipients.
+    // Bcc stays envelope-only: no Bcc header in the payload.
+    let msg = sample()
+    msg.bcc = [named("Secret", "secret@example.com"), named("Budi2", "BUDI@example.com")]
+    let config = Config { host: "127.0.0.1", port: 2525, helo: "example.com", tls: "plain", auth: "none" }
+    let replies: Vec<str> = ["220 mock\r\n", "250 mock\r\n", "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n"]
+    let sent = match run_mock(config, msg, replies) { .Ok(v) => v, .Err(m) => { let e = Vec.new<str>(); e.push(m.clone()); e } }
+    let budi_count: u64 = 0
+    let secret_count: u64 = 0
+    for line in sent {
+        if line.contains("RCPT TO:<budi@example.com>") { budi_count = budi_count + 1 }
+        if line.contains("RCPT TO:<secret@example.com>") { secret_count = secret_count + 1 }
+        assert !line.contains("Bcc:")
+        assert !line.contains("secret@example.com>") || line.starts_with("RCPT")
+    }
+    assert budi_count == 1 && secret_count == 1
+    assert envelope_recipients(msg).len() == 2
+    assert recipients(msg).len() == 3
+}
+
+test "negative diff3 boundary rendered joins and limits" {
+    // Fixed rendered strings / joins cannot create the delimiter:
+    // candidates are boundary+"-alt"/"-mixed", never a bare word
+    // from a Content-Type line.
+    let msg = sample()
+    msg.html = "<p>hi</p>".clone()
+    msg.boundary = "alternative".clone()
+    assert build_mime(msg) is .Ok(_)
+    let msg2 = sample()
+    msg2.html = "<p>hi</p>".clone()
+    msg2.boundary = "x".repeat(60)
+    assert build_mime(msg2) is .Ok(mime) && mime.contains("--${"x".repeat(60)}-alt")
+    assert !is_valid_boundary("x".repeat(61))
+    assert !is_valid_boundary("a b")
+    assert !is_valid_boundary("-a")
+    assert !is_valid_boundary("a-")
+    assert is_valid_boundary("a'b(c)d+e_f,g.h/i:j=k?l")
+}
+
+test "negative diff3 idle multi literal and huge literal (env gated)" {
+    // Scripted servers: (1) IDLE continuation, one two-literal
+    // FETCH update, DONE -> tagged OK: the update survives whole
+    // and the session stays alive. (2) IDLE continuation, then a
+    // literal declared past the 1 MiB update budget and silence:
+    // IDLE must refuse from the header promptly (not wait out a
+    // 30s deadline), Err naming budget, session dead.
+    // MAIL_TEST_IDLE_DIFF3_HOST/PORT/PORT2 gate it.
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_IDLE_DIFF3_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_IDLE_DIFF3_PORT") ?? "10151"
+            let config = ImapConfig {
+                host: host.clone(),
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 10151 },
+                username: "ana@example.com",
+                password: "secret",
+                tls: "plain",
+                auth: "login",
+            }
+            let session = match imap_connect_login(config) {
+                .Ok(v) => v,
+                .Err(m) => { assert m.is_empty(); return },
+            }
+            let (back, idle_r) = imap_idle(move session, 1)
+            let was_alive = back.alive
+            imap_close(move back)
+            assert was_alive
+            assert idle_r is .Ok(updates) && updates.len() == 1
+                && updates[0].contains("BODY[TEXT]")
+            let port2_text: str = std.sys.Env.var("MAIL_TEST_IDLE_DIFF3_PORT2") ?? "10152"
+            let config2 = ImapConfig {
+                host,
+                port: try { std.num.parse_u64(port2_text)? } catch { _ => 10152 },
+                username: "ana@example.com",
+                password: "secret",
+                tls: "plain",
+                auth: "login",
+            }
+            let session2 = match imap_connect_login(config2) {
+                .Ok(v) => v,
+                .Err(m) => { assert m.is_empty(); return },
+            }
+            let start_ns = std.sys.Clock.wall().ns
+            let (back2, idle_r2) = imap_idle(move session2, 30)
+            let elapsed_ms = (std.sys.Clock.wall().ns - start_ns) / 1000000
+            let was_alive2 = back2.alive
+            imap_close(move back2)
+            assert elapsed_ms < 10000
+            assert !was_alive2
+            assert idle_r2 is .Err(m) && m.contains("budget")
+        }
+    }
+}
+
+test "wave24 imap search escaped quote literal desync rejected" {
+    // hh20 A1: escaped quote must not flip validator parity.
+    assert !imap_valid_criteria("SUBJECT \"a\\\" b\" {5}")
+    assert !imap_valid_criteria("SUBJECT \"a\\\\\" {5}")
+    assert !imap_valid_criteria("(OR SUBJECT \"a\\\" b\" {5} ALL)")
+    assert !imap_valid_criteria("SUBJECT {0005}")
+    assert !imap_valid_criteria("SUBJECT ~{5}")
+    // Malformed escapes are refused, not guessed.
+    assert !imap_valid_criteria("SUBJECT \"a\\qb\"")
+    assert !imap_valid_criteria("SUBJECT \"a\\")
+    // Controls: escaped quote/backslash inside a real quoted
+    // string, and a quoted literal marker, stay valid.
+    assert imap_valid_criteria("SUBJECT \"a\\\" b\"")
+    assert imap_valid_criteria("SUBJECT \"a\\\\b\"")
+    assert imap_valid_criteria("TEXT \"{5}\"")
+    assert imap_valid_criteria("UNSEEN")
+}
+test "wave24 imap flag atom allowlist ctl backslash rejected" {
+    // hh20 A2: pure builders must drop/reject these even with no
+    // session-path check. STORE builder drops invalid flags.
+    for bad in ["x\r\nA999\tDELETE\tINBOX", "a\\b", "\\\\Seen", "\\", "x\u{7f}", "x\u{0}y", "x\ty", "x y", "café", "x]{5}", "x%y", "x*y"] {
+        let cmd = imap_store_cmd("a001", "1", "FLAGS", [bad.clone()], false, false)
+        assert cmd == "a001 STORE 1 FLAGS ()\r\n"
+    }
+    // Controls: system flags and keyword atoms survive.
+    assert imap_store_cmd("a001", "1", "FLAGS", ["\\Seen", "$$MDNSent", "Custom-Flag_1"], false, false).contains("\\Seen $$MDNSent Custom-Flag_1")
+}
+test "wave24 dmarc strict default suffix spoof rejected" {
+    // hh13: strict is the aligned_from default; different
+    // organizations under a multi-label suffix never align.
+    assert !dmarc_dkim_aligned("victim.co.uk", "attacker.co.uk", true)
+    assert !dmarc_dkim_aligned("victim.github.io", "attacker.github.io", true)
+    assert !dmarc_dkim_aligned("sub.example.com", "example.com", true)
+    assert dmarc_dkim_aligned("example.com", "example.com", true)
+    assert dmarc_dkim_aligned("example.com.", "EXAMPLE.com", true)
+    assert dmarc_dkim_aligned("EXAMPLE.com", "example.com.", true)
+    assert !dmarc_dkim_aligned("example.com..", "example.com", true)
+    // Integration: valid signature, From in a subdomain of d=,
+    // aligned_from is now false (strict), valid stays true.
+    let msg = sample()
+    msg.from = named("Ana", "ana@sub.example.com")
+    let mime = ok_str(build_mime(msg))
+    let config = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, config))
+    let record = ok_str(dkim_dns_record(config))
+    let public = record[record.len() - 44..record.len()].clone()
+    assert match dkim_verify_detailed(signed, public, 1700000100) {
+        .Ok(r) => r.valid && !r.aligned_from,
+        .Err(_) => false,
+    }
 }

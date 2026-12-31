@@ -42,6 +42,18 @@ pub struct ImapConfig {
     allow_insecure_plain: bool = false,
     allow_password_fallback: bool = false,
     allow_preauth: bool = false,
+    // Aggregate session budget (wave6 M5): total response bytes
+    // (wire_in) and held response bytes (stored) across the whole
+    // session, on top of the per-response cap. 1..1 GiB; 0 is
+    // rejected, never "unlimited".
+    budget_wire_in_bytes: u64 = 67108864,
+    budget_stored_bytes: u64 = 67108864,
+    // Total deadline for one complete response, however slowly
+    // it trickles: 1..3600000 ms, default 600000 (10 minutes).
+    // This replaces the old undocumented read_timeout_ms * 20
+    // (which reached 3.3 hours at the maximum read timeout);
+    // imap_response_deadline_ms states the derived cap.
+    response_deadline_ms: u64 = 600000,
 }
 
 pub struct Mailbox {
@@ -125,6 +137,8 @@ pub linear struct Imap {
     host: str = "",
     allow_insecure_plain: bool = false,
     allow_preauth: bool = false,
+    budget: MailBudget = MailBudget {},
+    response_deadline_ms: u64 = 600000,
 }
 
 // ---------- command builders (pure) ----------
@@ -297,7 +311,18 @@ pub fn imap_valid_criteria(s: str) -> bool {
         if i >= s.len() { break }
         let b = s.byte(i)
         if in_quote {
-            if b == 92 { i = i + 1 }
+            if b == 92 {
+                // Escape-aware quoted-string scan (wave24 hh20 A1):
+                // only \" and \\ are quoted-specials. Skipping the
+                // escaped byte keeps validator parity with the
+                // server, so an escaped quote cannot hide a literal
+                // marker inside a phantom quote. Any other escape
+                // is malformed IMAP: refuse, never guess.
+                if i + 1 >= s.len() { return false }
+                let esc = s.byte(i + 1)
+                if esc != 34 && esc != 92 { return false }
+                i = i + 1
+            }
             else if b == 34 { in_quote = false }
         } else if b == 34 {
             in_quote = true
@@ -391,6 +416,13 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
     if config.tls_root_pem.len() > 4096 || has_ctl(config.tls_root_pem) {
         return .Err("config: invalid TLS root PEM path")
     }
+    if config.budget_wire_in_bytes == 0 || config.budget_wire_in_bytes > MAX_MAIL_BUDGET_BYTES
+        || config.budget_stored_bytes == 0 || config.budget_stored_bytes > MAX_MAIL_BUDGET_BYTES {
+        return .Err("config: imap budget limits must be between 1 and ${MAX_MAIL_BUDGET_BYTES} bytes (0 never means unlimited)")
+    }
+    if config.response_deadline_ms == 0 || config.response_deadline_ms > 3600000 {
+        return .Err("config: response_deadline_ms must be between 1 and 3600000")
+    }
     if tls_mode == "plain" && !config.allow_insecure_plain
         && (!config.username.is_empty() || !config.password.is_empty()
             || !config.oauth_token.is_empty())
@@ -413,6 +445,32 @@ fn imap_credential_gate(session: Imap, mechanism: str) -> Result<bool, str> {
     if !session.secure && !session.allow_insecure_plain
         && !is_loopback_host(session.host) {
         return .Err("config: refusing to send credentials over an unencrypted connection to non-loopback host ${session.host}")
+    }
+    .Ok(true)
+}
+
+// Capability gate for auth (wave6 M2, SMTP parity, fail-closed):
+// capabilities are a prerequisite for sending any credential.
+// Empty/unknown capabilities allow NOTHING -- not AUTHENTICATE
+// (mechanism must be advertised as AUTH=<mech>) and not LOGIN
+// (LOGINDISABLED cannot be ruled out). No silent fallback: `auto`
+// with unknown caps reaches LOGIN only to be refused here, before
+// one credential byte is written. Callers refresh CAPABILITY once
+// (imap_connect does, pre- and post-STARTTLS); a server that still
+// cannot state its capabilities is broken, not a compat mode.
+pub fn imap_auth_capability_gate(caps: Vec<str>, mechanism: str, secure: bool) -> Result<bool, str> {
+    if caps.is_empty() {
+        return .Err("auth: imap capabilities unknown (empty CAPABILITY reply); refusing to send credentials")
+    }
+    if mechanism == "LOGIN" {
+        if !secure && imap_has_capability(caps, "LOGINDISABLED") {
+            return .Err("auth: server disables login on an unencrypted connection (LOGINDISABLED)")
+        }
+        return .Ok(true)
+    }
+    let cap = "AUTH=${mechanism}"
+    if !imap_has_capability(caps, cap) {
+        return .Err("validation: server does not advertise ${cap}")
     }
     .Ok(true)
 }
@@ -477,6 +535,24 @@ fn imap_literal_len(segment: str) -> Option<u64> {
 // refused by the read loop instead of buffering without bound.
 pub const MAX_IMAP_RESPONSE_BYTES: u64 = 67108864
 
+// Total per-response deadline contract (wave6 M5): a response
+// must complete within response_deadline_ms however slowly it
+// trickles -- 1 byte per read timeout does not extend it. The
+// derived form from a read timeout is capped at 600000 ms.
+pub fn imap_response_deadline_ms(read_timeout_ms: u64) -> u64 {
+    if !timeout_ms_ok(read_timeout_ms) { return 600000 }
+    let derived = read_timeout_ms * 20
+    if derived > 600000 { 600000 } else { derived }
+}
+
+// True when a declared literal length exceeds the remaining
+// budget: such a literal is refused from its header line,
+// before the payload is waited for or allocated.
+pub fn imap_literal_over_budget(declared: u64, budget: MailBudget) -> bool {
+    declared > mail_budget_remaining(budget, "wire_in")
+        || declared > MAX_IMAP_RESPONSE_BYTES
+}
+
 pub struct ImapExtract {
     complete: bool = false,
     response: ImapResponse = ImapResponse {},
@@ -524,6 +600,29 @@ fn imap_bad_extract(lines: Vec<str>, line: str, rest: str) -> ImapExtract {
     }
 }
 
+// A BYE line, including the malformed spellings a closing
+// server might still emit ("* BYE\ttext", "*  BYE text"):
+// those start with "* " and would otherwise be collected as an
+// ordinary untagged update, leaving the client IDLE-ing (or
+// waiting for a tagged completion) on a dead connection. Any
+// BYE-shaped line is terminal; a literal body is skipped by
+// length before this is consulted, so message text cannot fake it.
+fn imap_is_bye_line(segment: str) -> bool {
+    if !segment.starts_with("* ") { return false }
+    let i: u64 = 2
+    loop {
+        if i >= segment.len() { return false }
+        let b = segment.byte(i)
+        if b != 32 && b != 9 { break }
+        i = i + 1
+    }
+    if segment.len() - i < 3 { return false }
+    if upper(segment[i..i + 3].clone()) != "BYE" { return false }
+    if segment.len() - i == 3 { return true }
+    let sep = segment.byte(i + 3)
+    sep == 32 || sep == 9 || sep == 91
+}
+
 // Pull one complete response out of a buffer. With a tag, collect
 // untagged lines until the tagged completion line; literal blocks
 // ({n} followed by n bytes) in untagged data are skipped by
@@ -564,6 +663,22 @@ pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
                     return imap_bad_extract(lines, buf[line_start..c].clone(),
                         buf[c + 2..buf.len()].clone())
                 }
+                if n > MAX_IMAP_RESPONSE_BYTES {
+                    // Declared past the response budget: refuse
+                    // from the header, do not wait for or buffer
+                    // the payload (wave6 M5).
+                    lines.push(buf[line_start..c].clone())
+                    return ImapExtract {
+                        complete: true,
+                        response: ImapResponse {
+                            lines: lines.clone(),
+                            tagged: buf[line_start..c].clone(),
+                            status: "BAD".clone(),
+                            text: "budget: imap literal exceeds ${MAX_IMAP_RESPONSE_BYTES} byte budget; refused from literal header".clone(),
+                        },
+                        rest: buf[c + 2..buf.len()].clone(),
+                    }
+                }
                 if buf.len() < c + 2 + n { return ImapExtract {} }
                 pos = c + 2 + n
                 seg_start = pos
@@ -582,7 +697,7 @@ pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
                 rest: buf[pos..buf.len()].clone(),
             }
         }
-        if starts_ci(last, "* BYE ") || upper(last) == "* BYE" {
+        if imap_is_bye_line(last) {
             // BYE is terminal wherever it appears: the server is
             // closing, no tagged completion will follow.
             return ImapExtract {
@@ -1000,12 +1115,14 @@ fn imap_as_config(config: ImapConfig) -> Config {
     }
 }
 
-fn imap_read_response(move conn: Conn, tag: str) -> (Conn, Result<ImapResponse, str>)
+fn imap_read_response(move conn: Conn, tag: str, deadline_ms: u64) -> (Conn, Result<ImapResponse, str>)
     needs { std.sys.Net, std.sys.Clock, tls.Tls }
 {
     let cur = move conn
     let start_ns = std.sys.Clock.wall().ns
-    let budget_ms = if timeout_ms_ok(cur.read_timeout_ms) { cur.read_timeout_ms * 20 } else { 600000 }
+    // Explicit total deadline (config response_deadline_ms,
+    // default 600000); a trickling peer cannot extend it.
+    let budget_ms = if deadline_ms >= 1 && deadline_ms <= 3600000 { deadline_ms } else { 600000 }
     loop {
         let elapsed_ms = (std.sys.Clock.wall().ns - start_ns) / 1000000
         if elapsed_ms >= budget_ms.to_i64() {
@@ -1058,23 +1175,32 @@ fn imap_exec_append(move session: Imap, command: str, payload: str) -> (Imap, Re
 fn imap_exchange(move session: Imap, command: str, mode: str, username: str, password: str, payload: str) -> (Imap, Result<ImapResponse, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    let Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth } = move session
+    let Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms } = move session
     if !alive {
-        let back = Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Err("transport: imap session is closed"))
     }
     let tag = imap_tag(next_tag)
     next_tag = next_tag + 1
     let verb_parts = command.split(" ")
     let verb = if verb_parts.is_empty() { "command".clone() } else { upper(verb_parts[0]) }
+    // Aggregate budget (wave6 M5): charge before writing, so an
+    // over-budget command/payload is never partially sent.
+    match mail_budget_charge(budget, "wire_out", "imap ${verb}", tag.len() + command.len() + 3) {
+        .Ok(next) => { budget = next },
+        .Err(m) => {
+            let back = Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+            return (back, .Err(m.clone()))
+        }
+    }
     let (c1, wrote) = conn_write(move conn, "${tag} ${command}\r\n")
     if wrote is .Err(m) {
-        let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Err("${m} during imap ${verb}"))
     }
-    let (c2, resp) = imap_read_response(move c1, tag)
+    let (c2, resp) = imap_read_response(move c1, tag, response_deadline_ms)
     if resp is .Err(m) {
-        let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Err(m.clone()))
     }
     let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
@@ -1084,7 +1210,7 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
     if mode == "append" && r.status == "OK" {
         // Tagged OK with no continuation: the literal was never
         // sent. This is an error, never a successful APPEND.
-        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Err("protocol: imap APPEND completed without a continuation; message was not sent"))
     }
     if r.status == "+" {
@@ -1092,7 +1218,7 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
             // Server waits for a continuation answer we will not
             // send; the next command would be read as that
             // answer. Session is desynced: mark it dead.
-            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
             return (back, .Err("protocol: imap ${verb} got an unexpected continuation request; session closed"))
         }
         let answer = payload.clone()
@@ -1100,21 +1226,28 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
             match cram_md5_response(username, password, r.text) {
                 .Ok(v) => { answer = v; cram_answer = answer.clone() },
                 .Err(m) => {
-                    let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+                    let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
                     return (back, .Err(m.clone()))
                 }
+            }
+        }
+        match mail_budget_charge(budget, "wire_out", "imap ${verb} continuation", answer.len() + 2) {
+            .Ok(next) => { budget = next },
+            .Err(m) => {
+                let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+                return (back, .Err(m.clone()))
             }
         }
         let (c3, wrote2) = conn_write(move conn_now, "${answer}\r\n")
         conn_now = c3
         if wrote2 is .Err(m) {
-            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
             return (back, .Err("${m} during imap ${verb} continuation"))
         }
-        let (c4, resp2) = imap_read_response(move conn_now, tag)
+        let (c4, resp2) = imap_read_response(move conn_now, tag, response_deadline_ms)
         conn_now = c4
         if resp2 is .Err(m) {
-            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
             if cram_answer.is_empty() { return (back, .Err(m.clone())) }
             return (back, .Err(redact_secrets(m, cram_secrets(username, password, r.text))))
         }
@@ -1125,31 +1258,49 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
         for line in final.lines.clone() { merged.push(line.clone()) }
         final.lines = merged
     }
+    // Charge the held response against the session aggregate;
+    // repeated under-cap responses cannot grow without bound.
+    let response_bytes: u64 = 0
+    for line in final.lines { response_bytes = response_bytes + line.len() + 2 }
+    let charged = match mail_budget_charge(budget, "wire_in", "imap ${verb}", response_bytes) {
+        .Ok(next) => match mail_budget_charge(next, "stored", "imap ${verb}", response_bytes) {
+            .Ok(next2) => next2,
+            .Err(m) => {
+                let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+                return (dead, .Err(m.clone()))
+            }
+        },
+        .Err(m) => {
+            let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+            return (dead, .Err(m.clone()))
+        }
+    }
+    budget = charged
     if final.status == "BYE" || r.status == "BYE" {
-        let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+        let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (dead, .Err("protocol: imap server sent BYE during ${verb}; session closed"))
     }
     if final.status == "+" {
         // Second continuation: server still waits for an answer;
         // session is desynced and must not be reused.
-        let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+        let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (dead, .Err("protocol: imap ${verb} got a second continuation request; session closed"))
     }
     if final.status == "OK" {
-        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Ok(final.clone()))
     }
     if final.status == "NO" {
         // Server refused this command; the session framing is
         // intact and stays usable.
-        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth }
+        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         let msg = "protocol: imap ${verb} failed: NO ${sanitize_wire_text(final.text)}"
         if cram_answer.is_empty() { return (back, .Err(msg)) }
         return (back, .Err(redact_secrets(msg, cram_secrets(username, password, r.text))))
     }
     // BAD or an unknown tagged status: client bug or desync.
     // The session must not be reused.
-    let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }
+    let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
     let msg = "protocol: imap ${verb} failed: ${sanitize_wire_text(final.status)} ${sanitize_wire_text(final.text)}; session closed"
     if cram_answer.is_empty() { return (dead, .Err(msg)) }
     (dead, .Err(redact_secrets(msg, cram_secrets(username, password, r.text))))
@@ -1196,7 +1347,7 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
         read_timeout_ms: config.read_timeout_ms,
         write_timeout_ms: config.write_timeout_ms,
     }
-    let (c1, greeting_r) = imap_read_response(move conn, "")
+    let (c1, greeting_r) = imap_read_response(move conn, "", config.response_deadline_ms)
     if greeting_r is .Err(m) { conn_close(move c1); return .Err(m.clone()) }
     let greeting = match greeting_r { .Ok(v) => v, .Err(_) => ImapResponse {} }
     let first = if greeting.lines.is_empty() { "".clone() } else { greeting.lines[0].clone() }
@@ -1229,12 +1380,27 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
         host: config.host.clone(),
         allow_insecure_plain: config.allow_insecure_plain,
         allow_preauth: config.allow_preauth,
+        budget: MailBudget {
+            wire_in_limit: config.budget_wire_in_bytes,
+            stored_limit: config.budget_stored_bytes,
+        },
+        response_deadline_ms: config.response_deadline_ms,
     }
     let (s1, caps_r) = imap_capability(move session)
     session = s1
     if caps_r is .Err(m) {
         imap_close(move session)
         return .Err(m.clone())
+    }
+    if session.capabilities.is_empty() {
+        // One refresh; still empty = unknown, and auth will be
+        // refused by imap_auth_capability_gate (0 credential bytes).
+        let (s1b, caps_r2) = imap_capability(move session)
+        session = s1b
+        if caps_r2 is .Err(m) {
+            imap_close(move session)
+            return .Err(m.clone())
+        }
     }
     if tls_mode == "starttls" {
         if !imap_has_capability(session.capabilities, "STARTTLS") {
@@ -1247,8 +1413,9 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
             imap_close(move session)
             return .Err(m.clone())
         }
+        let session_budget = session.budget.clone()
         let Imap { conn, next_tag, greeting: greet, .. } = move session
-        if !conn.buffer.is_empty() {
+        if assert_no_pre_tls_leftover(conn.buffer, conn.pending) is .Err(m) {
             conn_close(move conn)
             return .Err("tls: imap server sent extra data before STARTTLS")
         }
@@ -1279,11 +1446,21 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
             host: config.host.clone(),
             allow_insecure_plain: config.allow_insecure_plain,
             allow_preauth: config.allow_preauth,
+            budget: session_budget,
+            response_deadline_ms: config.response_deadline_ms,
         }
         let (s3, caps2_r) = imap_capability(move upgraded)
         if caps2_r is .Err(m) {
             imap_close(move s3)
             return .Err(m.clone())
+        }
+        if s3.capabilities.is_empty() {
+            let (s4, caps3_r) = imap_capability(move s3)
+            if caps3_r is .Err(m) {
+                imap_close(move s4)
+                return .Err(m.clone())
+            }
+            return .Ok(s4)
         }
         return .Ok(s3)
     }
@@ -1310,6 +1487,8 @@ pub fn imap_login(move session: Imap, username: str, password: str) -> (Imap, Re
     }
     let gate = imap_credential_gate(session, "LOGIN")
     if gate is .Err(m) { return (session, .Err(m.clone())) }
+    let cap_gate = imap_auth_capability_gate(session.capabilities, "LOGIN", session.secure)
+    if cap_gate is .Err(m) { return (session, .Err(m.clone())) }
     let (s1, resp) = imap_exec(move session, "LOGIN ${imap_quote(username)} ${imap_quote(password)}")
     if resp is .Err(m) {
         let secrets: Vec<str> = [password.clone(), base64_text(password)]
@@ -1753,11 +1932,11 @@ fn envelope_addresses(value: Sexpr) -> str {
         // a mailbox carrying "@evil.com" (or a host carrying
         // framing) must not be concatenated into a second,
         // different address than either field names. A hostless
-        // entry (group marker) keeps only a dot-atom mailbox.
-        let email = if host.is_empty() {
-            if !is_dot_atom(mailbox) { continue }
-            mailbox
-        } else {
+        // entry is a group start/end marker (mailbox = group
+        // name, host = NIL), never a routable mailbox: emitting
+        // the group name as an address would invent a recipient.
+        if host.is_empty() { continue }
+        let email = {
             let candidate = "${mailbox}@${host}"
             if !is_valid_address(candidate) { continue }
             candidate
@@ -2026,23 +2205,27 @@ pub fn imap_append_cmd(tag: str, mailbox: str, flags: Vec<str>, date: str, size:
 }
 
 fn valid_flag(flag: str) -> bool {
-    if flag.is_empty() || has_ctl(flag) || flag.contains("\t")
-        || flag.contains(" ") || has_bidi_or_invisible(flag) || flag.len() > 64 { return false }
-    let i: u64 = 0
+    // Allowlist, not denylist (wave24 hh20 A2): a flag is either a
+    // system flag (single leading backslash + atom) or a keyword
+    // atom. Atom bytes are printable ASCII 33..126 minus RFC 3501
+    // atom-specials ( ) { SP CTL % * " \ ] -- so CTL/TAB/CR/LF/DEL,
+    // non-ASCII, and any non-leading backslash never reach the
+    // wire, even through the pure builders with no session check.
+    if flag.is_empty() || flag.len() > 64 { return false }
+    let start: u64 = if flag.byte(0) == 92 { 1 } else { 0 }
+    if start >= flag.len() { return false }
+    let i: u64 = start
     loop {
         if i >= flag.len() { break }
         let b = flag.byte(i)
-        if b == 32 || b == 40 || b == 41 || b == 37 || b == 42 || b == 34
-            || b == 123 || b == 93 {
-            // Atom specials per RFC 3501: { and ] included, so a
-            // flag cannot carry a literal marker or list closer.
+        if b < 33 || b > 126 || b == 40 || b == 41 || b == 37
+            || b == 42 || b == 34 || b == 92 || b == 123 || b == 93 {
             return false
         }
         i = i + 1
     }
     true
 }
-
 fn valid_flags(flags: Vec<str>) -> bool {
     for f in flags { if !valid_flag(f) { return false } }
     true
@@ -2262,10 +2445,8 @@ fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, sec
     }
     let gate = imap_credential_gate(session, mechanism)
     if gate is .Err(m) { return (session, .Err(m.clone())) }
-    let cap = "AUTH=${mechanism}"
-    if !session.capabilities.is_empty() && !imap_has_capability(session.capabilities, cap) {
-        return (session, .Err("validation: server does not advertise ${cap}"))
-    }
+    let cap_gate = imap_auth_capability_gate(session.capabilities, mechanism, session.secure)
+    if cap_gate is .Err(m) { return (session, .Err(m.clone())) }
     let (s1, resp) = if mechanism == "XOAUTH2" {
         if secret.is_empty() { return (session, .Err("auth: XOAUTH2 needs an oauth token")) }
         imap_exec_payload(move session, "AUTHENTICATE XOAUTH2 ${xoauth2_response(username, secret)}", "")
@@ -2330,93 +2511,153 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
     if !session.capabilities.is_empty() && !imap_has_capability(session.capabilities, "IDLE") {
         return (session, .Err("validation: server does not advertise the IDLE capability"))
     }
-    let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth } = move session
+    let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms } = move session
     let tag = imap_tag(next_tag)
     next_tag = next_tag + 1
+    // Aggregate budget, charged before writing (IDLE + DONE
+    // lines), like imap_exchange: repeated IDLE calls cannot
+    // bypass the session wire_out/wire_in/stored limits.
+    match mail_budget_charge(budget, "wire_out", "imap IDLE", tag.len() + 13) {
+        .Ok(next) => { budget = next },
+        .Err(m) => {
+            let back = Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+            return (back, .Err(m.clone()))
+        }
+    }
     let (c1, wrote) = conn_write(move conn, "${tag} IDLE\r\n")
-    let rebuild = Imap { conn: c1, next_tag, capabilities: capabilities.clone(), greeting: greeting.clone(), selected: selected.clone(), username: username.clone(), secure, authenticated, alive, host: host.clone(), allow_insecure_plain, allow_preauth }
+    let rebuild = Imap { conn: c1, next_tag, capabilities: capabilities.clone(), greeting: greeting.clone(), selected: selected.clone(), username: username.clone(), secure, authenticated, alive, host: host.clone(), allow_insecure_plain, allow_preauth, budget: budget.clone(), response_deadline_ms }
     if wrote is .Err(m) {
         let Imap { conn: cx, .. } = move rebuild
-        return (Imap { conn: cx, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }, .Err("${m} during imap IDLE"))
+        return (Imap { conn: cx, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }, .Err("${m} during imap IDLE"))
     }
     let Imap { conn: c2, .. } = move rebuild
-    let (c3, resp) = imap_read_response(move c2, tag)
+    let (c3, resp) = imap_read_response(move c2, tag, response_deadline_ms)
     if resp is .Err(m) {
-        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }, .Err(m.clone()))
+        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }, .Err(m.clone()))
     }
     let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
     if r.status != "+" {
-        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth }, .Err("protocol: imap IDLE failed: ${r.status} ${sanitize_wire_text(r.text)}"))
+        // Only NO keeps the session usable; BYE/BAD/unknown is
+        // terminal, exactly as in imap_exchange.
+        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: r.status == "NO", host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }, .Err("protocol: imap IDLE failed: ${r.status} ${sanitize_wire_text(r.text)}"))
     }
     let updates = Vec.new<str>()
     let updates_bytes: u64 = 0
     let idle_over_budget = false
+    let idle_literal_over_budget = false
     let idle_protocol_error = false
+    let idle_bye = false
+    // Untagged lines before the continuation count against the
+    // same 10000-update / 1 MiB cap as polled updates; the
+    // response reader's own cap is far larger.
     for line in r.lines {
         if line.starts_with("* ") {
             updates_bytes = updates_bytes + line.len()
-            updates.push(line.clone())
+            if updates.len() >= 10000 || updates_bytes > 1048576 {
+                idle_over_budget = true
+            } else {
+                updates.push(line.clone())
+            }
         }
     }
     let conn_now = conn_set_nonblocking(move c3, true)
     let capped_secs = if timeout_secs > 86400 { 86400 } else { timeout_secs }
-    let polls = capped_secs * 20
-    let poll: u64 = 0
+    let idle_start_ns = std.sys.Clock.wall().ns
     loop {
-        // Drain complete untagged lines already buffered.
+        // Drain complete untagged lines already buffered. One
+        // line may carry several literals (a FETCH update with
+        // header and body literals): skip each by length, as
+        // imap_extract does, so the second literal body is not
+        // misread as a new response line.
         loop {
             let buf = conn_now.buffer.clone()
-            let crlf = find_opt(buf, "\r\n", 0)
-            if crlf is .None { break }
-            let c = crlf ?? 0
-            let segment = buf[0..c].clone()
-            if imap_segment_bad(segment) || !segment.starts_with("* ")
-                || segment.trim_end().ends_with("+}") {
-                idle_protocol_error = true
-                break
-            }
-            let lit = imap_literal_len(segment)
-            if lit is .Some(n) {
-                if buf.len() < c + 2 + n { break }
-                let after = c + 2 + n
-                let tail = find_opt(buf, "\r\n", after)
-                if tail is .None { break }
-                let end = tail ?? 0
-                updates_bytes = updates_bytes + end
-                if updates.len() >= 10000 || updates_bytes > 1048576 {
-                    idle_over_budget = true
+            let pos: u64 = 0
+            let line_end: u64 = 0
+            let complete = false
+            loop {
+                let crlf = find_opt(buf, "\r\n", pos)
+                if crlf is .None { break }
+                let c = crlf ?? 0
+                let segment = buf[pos..c].clone()
+                if imap_segment_bad(segment)
+                    || (pos == 0 && !segment.starts_with("* "))
+                    || segment.trim_end().ends_with("+}") {
+                    idle_protocol_error = true
                     break
                 }
-                updates.push(buf[0..end].clone())
-                conn_now.buffer = buf[end + 2..buf.len()].clone()
-                continue
+                if pos == 0 && imap_is_bye_line(segment) {
+                    // BYE is terminal wherever it appears (as in
+                    // imap_extract): the server is closing, no
+                    // DONE answer will follow.
+                    idle_bye = true
+                    break
+                }
+                let lit = imap_literal_len(segment)
+                if lit is .Some(n) {
+                    if n > 1048576 || updates_bytes + n > 1048576 {
+                        // Declared past the update budget: refuse
+                        // from the header, like imap_extract,
+                        // instead of waiting out the IDLE deadline
+                        // for a literal that can never be accepted.
+                        idle_literal_over_budget = true
+                        break
+                    }
+                    if buf.len() < c + 2 + n { break }
+                    pos = c + 2 + n
+                    continue
+                }
+                line_end = c
+                complete = true
+                break
             }
-            updates_bytes = updates_bytes + segment.len()
+            if idle_protocol_error || idle_bye || idle_literal_over_budget { break }
+            if !complete { break }
+            updates_bytes = updates_bytes + line_end
             if updates.len() >= 10000 || updates_bytes > 1048576 {
                 idle_over_budget = true
                 break
             }
-            updates.push(segment)
-            conn_now.buffer = buf[c + 2..buf.len()].clone()
+            updates.push(buf[0..line_end].clone())
+            conn_now.buffer = buf[line_end + 2..buf.len()].clone()
         }
-        if idle_over_budget || idle_protocol_error { break }
+        if idle_over_budget || idle_literal_over_budget
+            || idle_protocol_error || idle_bye { break }
         if conn_now.buffer.len() > 1048576 { idle_over_budget = true; break }
-        if poll >= polls { break }
+        // Wall-clock deadline: a flooding peer must not shorten
+        // the wait by burning poll iterations, and a silent one
+        // must not extend it past timeout_secs.
+        if (std.sys.Clock.wall().ns - idle_start_ns) / 1000000
+            >= (capped_secs * 1000).to_i64() { break }
         let (next, moved) = conn_try_read_more(move conn_now)
         conn_now = next
         if moved == 2 {
             // Invalid UTF-8 on the wire: protocol error, abort
             // without DONE (stream framing is untrustworthy).
-            return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth },
+            return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms },
                 .Err("protocol: invalid UTF-8 in imap IDLE response; session closed"))
+        }
+        if moved == 3 {
+            // Peer closed / transport failed mid-IDLE: terminal
+            // now, not at the deadline.
+            return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms },
+                .Err("transport: connection closed during imap IDLE; session closed"))
         }
         if moved == 0 {
             std.sys.Clock.sleep(std.time.millis(50))
         }
-        poll = poll + 1
+    }
+    if idle_literal_over_budget {
+        // Mid-literal and already over budget: no DONE (the
+        // server is still sending the literal), session closed.
+        return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms },
+            .Err("budget: imap IDLE literal exceeds 1048576 byte update budget; session closed"))
+    }
+    if idle_bye {
+        return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms },
+            .Err("protocol: imap server sent BYE during IDLE; session closed"))
     }
     if idle_protocol_error {
-        return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth },
+        return (Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms },
             .Err("protocol: malformed imap IDLE update; session closed"))
     }
     let (c4, wrote2) = conn_write(move conn_now, "DONE\r\n")
@@ -2424,17 +2665,40 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
     // writes enforce their timeouts by polling.
     let c5 = conn_set_nonblocking(move c4, true)
     if wrote2 is .Err(m) {
-        return (Imap { conn: c5, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }, .Err("${m} ending imap IDLE"))
+        return (Imap { conn: c5, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }, .Err("${m} ending imap IDLE"))
     }
-    let (c6, resp2) = imap_read_response(move c5, tag)
+    let (c6, resp2) = imap_read_response(move c5, tag, response_deadline_ms)
     if resp2 is .Err(m) {
-        return (Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth }, .Err(m.clone()))
+        return (Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }, .Err(m.clone()))
     }
     let final = match resp2 { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    // Untagged lines after DONE count against the same cap.
     for line in final.lines {
-        if line.starts_with("* ") { updates.push(line.clone()) }
+        if line.starts_with("* ") {
+            updates_bytes = updates_bytes + line.len()
+            if updates.len() >= 10000 || updates_bytes > 1048576 {
+                idle_over_budget = true
+            } else {
+                updates.push(line.clone())
+            }
+        }
     }
-    let back = Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: true, host, allow_insecure_plain, allow_preauth }
+    // Charge the held updates against the session aggregate
+    // (wire_in + stored), as imap_exchange does per response.
+    match mail_budget_charge(budget, "wire_in", "imap IDLE", updates_bytes) {
+        .Ok(next) => match mail_budget_charge(next, "stored", "imap IDLE", updates_bytes) {
+            .Ok(next2) => { budget = next2 },
+            .Err(m) => {
+                let dead = Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+                return (dead, .Err(m.clone()))
+            }
+        },
+        .Err(m) => {
+            let dead = Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+            return (dead, .Err(m.clone()))
+        }
+    }
+    let back = Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: final.status == "OK" || final.status == "NO", host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
     if idle_over_budget {
         return (back, .Err("budget: imap IDLE updates exceed 10000 update / 1048576 byte budget"))
     }

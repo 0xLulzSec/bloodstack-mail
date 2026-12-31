@@ -5,6 +5,40 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Wave24 High IMAP + P0 lama (breaking where noted): SEARCH
+  criteria validation is escape-aware and refuses malformed
+  quoted-string escapes, so an escaped quote cannot hide a
+  `{n}` literal marker from the validator while the server
+  waits for literal bytes (session desync); flag validation is
+  an atom allowlist (single leading backslash for system flags,
+  printable ASCII minus atom-specials), so CTL/TAB/CR/LF/DEL,
+  non-ASCII and non-leading backslashes never reach the wire
+  through the pure builders. `aligned_from` is now STRICT
+  (From domain equals `d=` exactly, one trailing root dot
+  normalized) instead of the two-label relaxed heuristic that
+  aligned different organizations under multi-label public
+  suffixes (`victim.co.uk` vs `attacker.co.uk`); the
+  `strict=false` helper remains only as a documented
+  heuristic-unsafe approximation, never used by verify.
+
+- Differential residual fixes: IMAP IDLE now treats `* BYE` and
+  transport EOF mid-IDLE as terminal (session dead, returns
+  promptly instead of polling to the deadline), BYE/BAD
+  completions no longer leave the session marked alive, the
+  10000-update / 1 MiB cap covers untagged lines before the
+  continuation and after DONE, IDLE charges the aggregate
+  MailBudget (wire_out/wire_in/stored) like other commands, and
+  the IDLE wait is a wall-clock deadline. The MIME boundary scan
+  also covers rendered forms (encoded-word headers, base64
+  bodies, safe_filename flattening, ASCII filename fallback and
+  RFC 2231 percent-encoding), which can create the delimiter
+  substring where the raw field does not contain it.
+  `classify_data_outcome` with no terminator started is always
+  NotSent (a stray code cannot mark a message Accepted),
+  validation/config NotSent outcomes are not `retryable`, and an
+  unknown outcome kind is a protocol error in the legacy wrapper
+  instead of being read as NotSent.
+
 - Audit fixes: DKIM oversigned/absent headers now hash as the
   empty string (RFC 6376 5.4) instead of a synthetic `name:`
   header, so signatures verify at conforming verifiers; RSA
@@ -13,6 +47,48 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   (`smtp_data_payload`); multi-byte UTF-8 no longer panics in
   DKIM relaxed canonicalization, `imap_quote`, quoted-string
   parsing or modified-UTF-7 decode.
+
+- Wave6 M4-M6 + M8a minimum, breaking where noted: random MIME
+  boundary verification -- the send-path candidate is now scanned
+  against the whole message (bodies, subject, addresses, custom
+  headers, attachment filename/type/Content-ID and attachment
+  base64), caller boundaries occurring anywhere are refused, and
+  `boundary_in_message`/`prepare_mime_random_with_id` are public
+  (`build_mime`/`prepare_mime` stay deterministic and labelled;
+  the send path is random, fail-closed, no deterministic
+  fallback). Aggregate `MailBudget` (wire_out/wire_in/stored,
+  checked charges, `LimitExceeded(stage, counter, ...)`) threaded
+  through SMTP sessions/batches and IMAP sessions, with finite
+  config limits (0 rejected, 1 GiB ceiling), batch preflight
+  (`mail_budget_check_batch`), IMAP literals over budget refused
+  from the header, and an explicit IMAP `response_deadline_ms`
+  total deadline (default 600000; replaces read_timeout*20 up to
+  3.3 h). Typed `SendOutcome`
+  (accepted/rejected/not_sent/ambiguous) via `smtp_send_outcome`,
+  `send_outcome` and `send_many_outcomes`: Message-ID generated
+  before DATA and returned in every variant, body and terminator
+  written separately, EOF/timeout/partial reply after the
+  terminator is Ambiguous (session dead, no internal retry,
+  reconcile by Message-ID), complete 4xx/5xx is Rejected (552
+  permanent), budget refusal before DATA is NotSent; legacy
+  `send`/`smtp_send`/`send_many` are lossy wrappers whose
+  Ambiguous Err names the Message-ID. M8a grammar minimum:
+  strict AUTH LOGIN prompts (unknown/empty/undecodable/reversed
+  cancel AUTH with `*` before any password -- breaking for
+  servers with nonstandard prompts), second-reply/421 and
+  mixed/garbage/four-digit reply grammar locked by tests.
+  Five named `wave6 ...` tests (115 total, one env-gated live).
+
+- Wave6 M1-M3 (z21 C01-C03), breaking: STARTTLS upgrade now
+  refuses any pre-TLS leftover, decoded buffer or partial UTF-8
+  `pending` tail alike (SMTP+IMAP, one helper, before
+  ClientHello); IMAP auth is fail-closed on empty/unknown
+  capabilities (AUTHENTICATE mechanism must be advertised, LOGIN
+  refused when capabilities are unknown, no `auto` fallback, one
+  CAPABILITY refresh in `imap_connect`); DKIM RSA signing requires
+  `allow_nonconstant_time_rsa` / `dkim_allow_nonconstant_time_rsa`
+  acknowledgement (not constant-time), ed25519 recommended and
+  ungated, RSA verify ungated. Four named `wave6 ...` tests.
 
 - Library shape for registry listing: removed `entry` from the
   library manifest, declared the smallest true `caps` set (`[.Fs, .Net, .Random]`, covering
