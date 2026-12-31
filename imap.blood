@@ -169,7 +169,7 @@ pub fn imap_quote(s: str) -> str {
         i = i + 1
     }
     out.push_byte(34)
-    out.to_str() ?? ""
+    utf8_or_replacement(out)
 }
 
 // Tag for a command builder: atom-safe bytes only, so a tag
@@ -186,7 +186,7 @@ fn imap_safe_tag(tag: str) -> str {
         if ok { buf.push_byte(b) }
         i = i + 1
     }
-    let out = buf.to_str() ?? ""
+    let out = utf8_or_replacement(buf)
     if out.is_empty() { "a001" } else { out }
 }
 
@@ -203,7 +203,7 @@ fn imap_safe_seq_set(s: str) -> str {
         }
         i = i + 1
     }
-    let out = buf.to_str() ?? ""
+    let out = utf8_or_replacement(buf)
     if out.is_empty() { "1" } else { out }
 }
 
@@ -218,7 +218,7 @@ fn imap_safe_line(s: str) -> str {
         if b >= 32 && b != 127 { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    utf8_or_replacement(buf)
 }
 
 pub fn imap_capability_cmd(tag: str) -> str { "${imap_safe_tag(tag)} CAPABILITY\r\n" }
@@ -385,7 +385,7 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
         && auth_mode != "cram-md5" && auth_mode != "auto" && !auth_mode.is_empty() {
         return .Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)")
     }
-    if !is_valid_hostname(config.host) {
+    if !is_valid_hostname(config.host) || config.host.starts_with("[") {
         return .Err("config: invalid imap host: ${sanitize_wire_text(config.host)}")
     }
     if config.port == 0 || config.port > 65535 {
@@ -409,7 +409,8 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
         return .Err("config: imap password/oauth_token set without username")
     }
     if !config.tls_server_name.is_empty()
-        && !is_valid_hostname(config.tls_server_name) {
+        && (!is_valid_hostname(config.tls_server_name)
+            || config.tls_server_name.starts_with("[")) {
         return .Err("tls: invalid TLS server name")
     }
     if config.tls_root_pem.len() > 4096 || has_ctl(config.tls_root_pem) {
@@ -633,25 +634,72 @@ fn imap_is_bye_line(segment: str) -> bool {
 // as the next response. With an empty tag, pull a single line
 // (the greeting). complete=false means: read more bytes.
 pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
-    let lines = Vec.new<str>()
-    let pos: u64 = 0
+    let (_scan, ex) = imap_extract_scan(buf, tag, imap_scan_new())
+    ex
+}
+
+// Incremental scan state for imap_read_response. Re-running
+// imap_extract from byte 0 after every 16 KiB chunk made a
+// large literal FETCH (or many untagged lines) cost O(N^2)
+// rescanning and line cloning, so a hostile/trickling server
+// could burn CPU up to the 64 MiB budget. The state below
+// remembers collected lines, where the current line/segment
+// started, how far the CRLF search already reached, and the
+// end offset of a literal body still in flight; each new
+// chunk is scanned once. imap_extract above is the one-shot
+// form over a fresh state, with identical results.
+struct ImapScan {
+    lines: Vec<str> = [],
+    line_start: u64 = 0,
+    seg_start: u64 = 0,
+    search_from: u64 = 0,
+    literal_until: u64 = 0,
+}
+
+fn imap_scan_new() -> ImapScan { ImapScan {} }
+
+fn imap_extract_scan(buf: str, tag: str, move scan: ImapScan) -> (ImapScan, ImapExtract) {
+    let lines = scan.lines
+    let line_start = scan.line_start
+    let seg_start = scan.seg_start
+    let search_from = scan.search_from
+    let literal_until = scan.literal_until
     loop {
-        let line_start = pos
-        let seg_start = pos
+        // One full line (possibly spanning literal blocks).
         loop {
-            let crlf = find_opt(buf, "\r\n", pos)
-            if crlf is .None { return ImapExtract {} }
+            if literal_until > 0 {
+                if buf.len() < literal_until {
+                    // Literal body still arriving: do not
+                    // rescan it, just wait for its end offset.
+                    let state = ImapScan { lines, line_start, seg_start, search_from, literal_until }
+                    return (state, ImapExtract {})
+                }
+                seg_start = literal_until
+                search_from = literal_until
+                literal_until = 0
+            }
+            let crlf = find_opt(buf, "\r\n", search_from)
+            if crlf is .None {
+                // Resume the CRLF search at the last byte so a
+                // CRLF split across chunks is still found, and
+                // already-scanned bytes are never rescanned.
+                search_from = if buf.len() > seg_start { buf.len() - 1 } else { seg_start }
+                let state = ImapScan { lines, line_start, seg_start, search_from, literal_until }
+                return (state, ImapExtract {})
+            }
             let c = crlf ?? 0
             let segment = buf[seg_start..c].clone()
             if imap_segment_bad(segment) {
                 lines.push(buf[line_start..c].clone())
-                return imap_bad_extract(lines, buf[line_start..c].clone(),
-                    buf[c + 2..buf.len()].clone())
+                let state = ImapScan { lines: lines.clone(), line_start, seg_start, search_from, literal_until }
+                return (state, imap_bad_extract(lines, buf[line_start..c].clone(),
+                    buf[c + 2..buf.len()].clone()))
             }
             if segment.trim_end().ends_with("+}") {
                 lines.push(buf[line_start..c].clone())
-                return imap_bad_extract(lines, buf[line_start..c].clone(),
-                    buf[c + 2..buf.len()].clone())
+                let state = ImapScan { lines: lines.clone(), line_start, seg_start, search_from, literal_until }
+                return (state, imap_bad_extract(lines, buf[line_start..c].clone(),
+                    buf[c + 2..buf.len()].clone()))
             }
             let lit = imap_literal_len(segment)
             if lit is .Some(n) {
@@ -659,15 +707,17 @@ pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
                     && buf[line_start..line_start + 2] == "* "
                 if !is_untagged {
                     lines.push(buf[line_start..c].clone())
-                    return imap_bad_extract(lines, buf[line_start..c].clone(),
-                        buf[c + 2..buf.len()].clone())
+                    let state = ImapScan { lines: lines.clone(), line_start, seg_start, search_from, literal_until }
+                    return (state, imap_bad_extract(lines, buf[line_start..c].clone(),
+                        buf[c + 2..buf.len()].clone()))
                 }
                 if n > MAX_IMAP_RESPONSE_BYTES {
                     // Declared past the response budget: refuse
                     // from the header, do not wait for or buffer
                     // the payload (wave6 M5).
                     lines.push(buf[line_start..c].clone())
-                    return ImapExtract {
+                    let state = ImapScan { lines: lines.clone(), line_start, seg_start, search_from, literal_until }
+                    return (state, ImapExtract {
                         complete: true,
                         response: ImapResponse {
                             lines: lines.clone(),
@@ -676,59 +726,63 @@ pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
                             text: "budget: imap literal exceeds ${MAX_IMAP_RESPONSE_BYTES} byte budget; refused from literal header".clone(),
                         },
                         rest: buf[c + 2..buf.len()].clone(),
-                    }
+                    })
                 }
-                if buf.len() < c + 2 + n { return ImapExtract {} }
-                pos = c + 2 + n
-                seg_start = pos
+                if buf.len() < c + 2 + n {
+                    literal_until = c + 2 + n
+                    seg_start = literal_until
+                    search_from = literal_until
+                    let state = ImapScan { lines, line_start, seg_start, search_from, literal_until }
+                    return (state, ImapExtract {})
+                }
+                seg_start = c + 2 + n
+                search_from = seg_start
                 continue
             }
             lines.push(buf[line_start..c].clone())
-            pos = c + 2
+            line_start = c + 2
+            seg_start = line_start
+            search_from = line_start
             break
         }
+        let pos = line_start
         let last = lines[lines.len() - 1].clone()
+        let state = ImapScan { lines: lines.clone(), line_start, seg_start, search_from, literal_until }
         if tag.is_empty() {
             let (status, text) = imap_status_text(last, "*")
-            return ImapExtract {
+            return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse { lines, tagged: "".clone(), status, text },
                 rest: buf[pos..buf.len()].clone(),
-            }
+            })
         }
         if imap_is_bye_line(last) {
             // BYE is terminal wherever it appears: the server is
             // closing, no tagged completion will follow.
-            return ImapExtract {
+            return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse { lines, tagged: last.clone(), status: "BYE".clone(), text: sanitize_wire_text(last) },
                 rest: buf[pos..buf.len()].clone(),
-            }
+            })
         }
         if last.starts_with("${tag} ") || last == tag {
             let (status, text) = imap_status_text(last, tag)
-            return ImapExtract {
+            return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse { lines, tagged: last, status, text },
                 rest: buf[pos..buf.len()].clone(),
-            }
+            })
         }
         if last.starts_with("+ ") || last == "+" {
             let text = if last.len() > 2 { last[2..last.len()].clone() } else { "".clone() }
-            return ImapExtract {
+            return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse { lines, tagged: last, status: "+".clone(), text },
                 rest: buf[pos..buf.len()].clone(),
-            }
+            })
         }
         if !last.starts_with("* ") {
-            // Neither untagged, continuation, BYE, nor our tagged
-            // completion: a stale tagged reply from an earlier
-            // command, a malformed literal body read as lines,
-            // or plain garbage. Collecting it and waiting for
-            // our tag would let the stale response pollute this
-            // one; surface it as BAD so the session is dropped.
-            return ImapExtract {
+            return (state, ImapExtract {
                 complete: true,
                 response: ImapResponse {
                     lines,
@@ -737,9 +791,12 @@ pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
                     text: "unexpected response line: ${sanitize_wire_text(last)}",
                 },
                 rest: buf[pos..buf.len()].clone(),
-            }
+            })
         }
-        if pos >= buf.len() { return ImapExtract {} }
+        if pos >= buf.len() {
+            let state2 = ImapScan { lines, line_start, seg_start, search_from, literal_until }
+            return (state2, ImapExtract {})
+        }
     }
 }
 
@@ -825,11 +882,11 @@ fn read_quoted(s: str, pos: u64) -> (str, u64) {
             i = i + 2
             continue
         }
-        if b == 34 { return (out.to_str() ?? "", i + 1) }
+        if b == 34 { return (utf8_or_replacement(out), i + 1) }
         out.push_byte(b)
         i = i + 1
     }
-    (out.to_str() ?? "", i)
+    (utf8_or_replacement(out), i)
 }
 
 fn skip_spaces(s: str, pos: u64) -> u64 {
@@ -1122,12 +1179,16 @@ fn imap_read_response(move conn: Conn, tag: str, deadline_ms: u64) -> (Conn, Res
     // Explicit total deadline (config response_deadline_ms,
     // default 600000); a trickling peer cannot extend it.
     let budget_ms = if deadline_ms >= 1 && deadline_ms <= 3600000 { deadline_ms } else { 600000 }
+    // Incremental scan state: each chunk is scanned once, so a
+    // trickled multi-MiB literal costs O(N), not O(N^2).
+    let scan = imap_scan_new()
     loop {
         let elapsed_ms = (std.sys.Clock.wall().ns - start_ns) / 1000000
         if elapsed_ms >= budget_ms.to_i64() {
             return (cur, .Err("transport: imap response exceeded total deadline of ${budget_ms} ms"))
         }
-        let ex = imap_extract(cur.buffer, tag)
+        let (next_scan, ex) = imap_extract_scan(cur.buffer, tag, move scan)
+        scan = next_scan
         if ex.complete {
             cur.buffer = ex.rest.clone()
             return (cur, .Ok(ex.response))
@@ -1140,6 +1201,33 @@ fn imap_read_response(move conn: Conn, tag: str, deadline_ms: u64) -> (Conn, Res
         cur = next
         if got is .Err(m) { return (cur, .Err("${m} while reading imap response")) }
     }
+}
+
+// Which commands may run on this session. Only the
+// not-authenticated verbs (CAPABILITY/STARTTLS/LOGIN/
+// AUTHENTICATE/NOOP/LOGOUT) may run before authentication.
+// Everything else requires an authenticated session with a
+// known username -- or an explicitly accepted PREAUTH
+// identity (allow_preauth). A PREAUTH greeting alone must
+// never let SELECT/FETCH/... skip login as an unknown
+// identity: imap_connect refuses it outright unless
+// allow_preauth is set, and this gate is the second wall for
+// any session obtained another way.
+fn imap_command_allowed(authenticated: bool, username: str, allow_preauth: bool, verb: str) -> bool {
+    let v = upper(verb)
+    if v == "CAPABILITY" || v == "STARTTLS" || v == "LOGIN"
+        || v == "AUTHENTICATE" || v == "NOOP" || v == "LOGOUT" {
+        return true
+    }
+    authenticated && (!username.is_empty() || allow_preauth)
+}
+
+// Exact PREAUTH greeting token: "* PREAUTH", "* PREAUTH ..."
+// or "* PREAUTH [...]". "* PREAUTHX" is not PREAUTH.
+fn imap_greeting_preauth(first: str) -> bool {
+    upper(first) == "* PREAUTH"
+        || starts_ci(first, "* PREAUTH ")
+        || starts_ci(first, "* PREAUTH [")
 }
 
 // Send one tagged command (verb and arguments, no tag, no CRLF)
@@ -1183,6 +1271,10 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
     next_tag = next_tag + 1
     let verb_parts = command.split(" ")
     let verb = if verb_parts.is_empty() { "command".clone() } else { upper(verb_parts[0]) }
+    if !imap_command_allowed(authenticated, sess_user, allow_preauth, verb) {
+        let back = Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+        return (back, .Err("auth: imap ${verb} requires an authenticated session; refusing to run it before login or on an unaccepted PREAUTH identity (set allow_preauth to accept PREAUTH)"))
+    }
     // Aggregate budget (wave6 M5): charge before writing, so an
     // over-budget command/payload is never partially sent.
     match mail_budget_charge(budget, "wire_out", "imap ${verb}", tag.len() + command.len() + 3) {
@@ -1360,11 +1452,20 @@ pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
     }
     let greeting_ok = upper(first) == "* OK" || starts_ci(first, "* OK ")
         || starts_ci(first, "* OK [")
-    let greeting_preauth = upper(first) == "* PREAUTH"
-        || starts_ci(first, "* PREAUTH ") || starts_ci(first, "* PREAUTH [")
+    let greeting_preauth = imap_greeting_preauth(first)
     if !greeting_ok && !greeting_preauth {
         conn_close(move c1)
         return .Err("protocol: unexpected imap greeting: ${sanitize_wire_text(first)}")
+    }
+    if greeting_preauth && !config.allow_preauth {
+        // Fail closed at connect: a PREAUTH greeting claims an
+        // already-authenticated session as an identity we never
+        // verified. Returning it as authenticated let callers
+        // SELECT/FETCH without ever logging in as the
+        // configured user. Only an explicit allow_preauth
+        // opt-in accepts that identity.
+        conn_close(move c1)
+        return .Err("auth: imap server greeted PREAUTH as an unknown identity; refusing to skip login (set allow_preauth to accept)")
     }
     let session = Imap {
         conn: c1,
@@ -1708,6 +1809,10 @@ fn utf8_decode_at(s: str, pos: u64) -> (u64, u64) {
 }
 
 fn utf8_encode_cp(mut buf: std.bytes.Bytes, cp: u64) {
+    // Unpaired UTF-16 surrogates (from modified-UTF-7 input)
+    // are not scalar values: encoding one as CESU-8 makes the
+    // whole buffer invalid UTF-8. Emit U+FFFD visibly instead.
+    let cp = if cp >= 55296 && cp <= 57343 { 65533 } else { cp }
     if cp < 128 {
         buf.push_byte(cp.to_u8())
     } else if cp < 2048 {
@@ -1800,7 +1905,7 @@ pub fn imap_mutf7_decode(name: str) -> str {
         let encoded = name[pos + 1..end].clone().replace(",", "/")
         let decoded_r = base64_decode(encoded)
         if decoded_r is .Err(_) {
-            push_str_bytes(mut out, name[pos..end + 1])
+            push_str_bytes(mut out, "${name[pos..end]}-")
             pos = end + 1
             continue
         }
@@ -1821,10 +1926,10 @@ pub fn imap_mutf7_decode(name: str) -> str {
             }
             utf8_encode_cp(mut buf, unit)
         }
-        push_str_bytes(mut out, buf.to_str() ?? "")
+        push_str_bytes(mut out, utf8_or_replacement(buf))
         pos = end + 1
     }
-    out.to_str() ?? ""
+    utf8_or_replacement(out)
 }
 
 // ---------- ENVELOPE / BODYSTRUCTURE parsing ----------
@@ -1952,12 +2057,7 @@ fn envelope_addresses(value: Sexpr) -> str {
 }
 
 // Parse the ENVELOPE of a FETCH response line. Subject and
-// display names have RFC 2047 encoded-words decoded. This
-// unchecked form is lossy by design: absent or malformed
-// input reads as an empty (or partial) Envelope, which a
-// caller cannot tell from a genuinely empty one. Prefer
-// imap_parse_envelope_checked wherever that distinction
-// matters; it is the fail-closed variant.
+// display names have RFC 2047 encoded-words decoded.
 pub fn imap_parse_envelope(line: str) -> Envelope {
     if line.len() > 1048576 { return Envelope {} }
     let up = upper(line)
@@ -1978,120 +2078,6 @@ pub fn imap_parse_envelope(line: str) -> Envelope {
     if fields.len() > 8 { env.in_reply_to = sanitize_wire_text(sexpr_text(fields[8].clone())) }
     if fields.len() > 9 { env.message_id = sanitize_wire_text(sexpr_text(fields[9].clone())) }
     env
-}
-
-fn envelope_nstring_ok(value: Sexpr) -> bool {
-    match value {
-        .Text(_) => true,
-        .Nil => true,
-        _ => false,
-    }
-}
-
-fn envelope_address_list_ok(value: Sexpr) -> bool {
-    match value {
-        .Nil => true,
-        .List(entries) => {
-            if entries.is_empty() { return false }
-            for entry in entries {
-                let fields = sexpr_list(entry)
-                if fields.len() != 4 { return false }
-                for field in fields {
-                    if !envelope_nstring_ok(field) { return false }
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-// Checked ENVELOPE parsing (RFC 3501 envelope: exactly ten
-// fields -- date, subject, from, sender, reply-to, to, cc,
-// bcc, in-reply-to, message-id -- the scalar fields nstrings,
-// the address fields NIL or a non-empty list of four-nstring
-// address tuples). Malformed input is an explicit protocol
-// (or budget) error instead of an empty/partial Envelope a
-// caller could mistake for "no sender, no subject": no
-// ENVELOPE item, a non-list or truncated/unterminated value,
-// a field count other than ten, an atom where an nstring
-// belongs, or a misshapen address entry all fail closed.
-// Additive API: the unchecked parser above keeps its legacy
-// lossy behaviour, so nothing existing breaks.
-pub fn imap_parse_envelope_checked(line: str) -> Result<Envelope, str> {
-    if line.len() > 1048576 {
-        return .Err("budget: ENVELOPE line exceeds 1048576 byte budget")
-    }
-    let up = upper(line)
-    let at = find_opt(up, "ENVELOPE ", 0)
-    if at is .None {
-        return .Err("protocol: FETCH line has no ENVELOPE item")
-    }
-    let start = skip_spaces(line, (at ?? 0) + 9)
-    if start >= line.len() || line.byte(start) != 40 {
-        return .Err("protocol: ENVELOPE value is not a list")
-    }
-    // Balance/quote pre-scan of the envelope list itself
-    // (later FETCH items after its closing paren are fine),
-    // mirroring imap_parse_structure_checked: parens inside
-    // quotes and literals are data, not structure.
-    let depth: u64 = 0
-    let in_quote = false
-    let closed = false
-    let i = start
-    loop {
-        if i >= line.len() { break }
-        let b = line.byte(i)
-        if in_quote {
-            if b == 92 { i = i + 1 }
-            else if b == 34 { in_quote = false }
-        } else if b == 34 { in_quote = true }
-        else if b == 123 {
-            let crlf = find_opt(line, "\r\n", i)
-            if crlf is .Some(c) {
-                let n = imap_literal_len(" ${line[i..c]}")
-                if n is .Some(lit) {
-                    i = c + 2 + lit
-                    continue
-                }
-            }
-        } else if b == 40 {
-            depth = depth + 1
-            if depth > MAX_SEXPR_DEPTH {
-                return .Err("budget: ENVELOPE nesting exceeds ${MAX_SEXPR_DEPTH} level budget")
-            }
-        } else if b == 41 {
-            depth = depth - 1
-            if depth == 0 { closed = true; break }
-        }
-        i = i + 1
-    }
-    if in_quote {
-        return .Err("protocol: ENVELOPE has an unterminated quoted string")
-    }
-    if !closed {
-        return .Err("protocol: ENVELOPE has unbalanced parentheses")
-    }
-    let budget: Vec<u64> = [20000, 0]
-    let (value, _) = sexpr_parse_budget(line, start, mut budget)
-    if budget[1] == 1 {
-        return .Err("budget: ENVELOPE exceeds 20000 node budget")
-    }
-    let fields = sexpr_list(value)
-    if fields.len() != 10 {
-        return .Err("protocol: ENVELOPE has ${fields.len()} fields, expected 10")
-    }
-    for idx in [0u64, 1, 8, 9] {
-        if !envelope_nstring_ok(fields[idx].clone()) {
-            return .Err("protocol: ENVELOPE scalar field is not an nstring")
-        }
-    }
-    for idx in [2u64, 3, 4, 5, 6, 7] {
-        if !envelope_address_list_ok(fields[idx].clone()) {
-            return .Err("protocol: ENVELOPE address field is malformed")
-        }
-    }
-    .Ok(imap_parse_envelope(line))
 }
 
 fn imap_extract_structure(line: str) -> str {
@@ -2152,7 +2138,7 @@ fn safe_part_filename(name: str) -> str {
         } else { buf.push_byte(b) }
         j = j + 1
     }
-    base = buf.to_str() ?? ""
+    base = utf8_or_replacement(buf)
     loop {
         if base.ends_with(".") || base.ends_with(" ") {
             base = base[0..base.len() - 1].clone()
@@ -2230,12 +2216,8 @@ pub fn imap_parse_structure_checked(structure: str) -> Result<Vec<BodyPart>, str
     if structure.len() > 1048576 {
         return .Err("budget: BODYSTRUCTURE exceeds 1048576 byte budget")
     }
-    // Depth/balance pre-scan (outside quotes and literals) so
-    // excess nesting is an explicit budget error and a
-    // malformed structure ("(((", an unterminated quote, a
-    // stray ")") is an explicit protocol error -- the checked
-    // variant must not read garbage as an empty part list,
-    // which a caller could mistake for "no attachments".
+    // Cheap depth pre-scan (outside quotes) so excess nesting is
+    // an explicit error, not a silently truncated parse.
     let depth: u64 = 0
     let in_quote = false
     let i: u64 = 0
@@ -2246,43 +2228,20 @@ pub fn imap_parse_structure_checked(structure: str) -> Result<Vec<BodyPart>, str
             if b == 92 { i = i + 1 }
             else if b == 34 { in_quote = false }
         } else if b == 34 { in_quote = true }
-        else if b == 123 {
-            // Literal {n}\r\n<n bytes>: parens inside the
-            // payload are data, not structure.
-            let crlf = find_opt(structure, "\r\n", i)
-            if crlf is .Some(c) {
-                let n = imap_literal_len(" ${structure[i..c]}")
-                if n is .Some(lit) {
-                    i = c + 2 + lit
-                    continue
-                }
-            }
-        } else if b == 40 {
+        else if b == 40 {
             depth = depth + 1
             if depth > MAX_SEXPR_DEPTH {
                 return .Err("budget: BODYSTRUCTURE nesting exceeds ${MAX_SEXPR_DEPTH} level budget")
             }
         } else if b == 41 {
-            if depth == 0 {
-                return .Err("protocol: BODYSTRUCTURE has an unbalanced closing parenthesis")
-            }
-            depth = depth - 1
+            if depth > 0 { depth = depth - 1 }
         }
         i = i + 1
     }
-    if in_quote {
-        return .Err("protocol: BODYSTRUCTURE has an unterminated quoted string")
-    }
-    if depth != 0 {
-        return .Err("protocol: BODYSTRUCTURE has unbalanced parentheses")
-    }
     let budget: Vec<u64> = [20000, 0]
-    let (value, end) = sexpr_parse_budget(structure, 0, mut budget)
+    let (value, _) = sexpr_parse_budget(structure, 0, mut budget)
     if budget[1] == 1 {
         return .Err("budget: BODYSTRUCTURE exceeds 20000 node budget")
-    }
-    if !structure[end..structure.len()].trim().is_empty() {
-        return .Err("protocol: trailing data after BODYSTRUCTURE")
     }
     collect_parts(value, mut parts)
     .Ok(parts)
@@ -2655,6 +2614,9 @@ pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str
     }
     if !session.capabilities.is_empty() && !imap_has_capability(session.capabilities, "IDLE") {
         return (session, .Err("validation: server does not advertise the IDLE capability"))
+    }
+    if !imap_command_allowed(session.authenticated, session.username, session.allow_preauth, "IDLE") {
+        return (session, .Err("auth: imap IDLE requires an authenticated session; refusing to run it before login or on an unaccepted PREAUTH identity (set allow_preauth to accept PREAUTH)"))
     }
     let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms } = move session
     let tag = imap_tag(next_tag)

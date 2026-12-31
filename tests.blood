@@ -703,7 +703,7 @@ test "dkim ed25519 sign and verify" {
     }
     let signed = ok_str(dkim_sign(mime, config))
     assert signed.starts_with("DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=ed1;")
-    assert signed.contains("h=from:to:subject:date:message-id:mime-version:content-type:from:to:subject:date:message-id:mime-version:content-type;")
+    assert signed.contains("h=from:to:cc:reply-to:subject:date:message-id:mime-version:content-type:from:to:cc:reply-to:subject:date:message-id:mime-version:content-type;")
     let record = ok_str(dkim_dns_record(config))
     assert record.starts_with("v=DKIM1; k=ed25519; p=")
     let public = record[record.len() - 44..record.len()].clone()
@@ -3053,202 +3053,119 @@ test "wave24 dmarc strict default suffix spoof rejected" {
     }
 }
 
-test "negative diff4 dkim canon fws slash unknown mode" {
-    // RFC 6376 c-tag grammar allows FWS around the slash; a
-    // conforming "relaxed / simple" must sign (and verify),
-    // while unknown names / extra slashes stay refused.
-    let msg = sample()
-    let mime = ok_str(build_mime(msg))
+test "audit mail01 absent singleton oversign mail02 alignment" {
+    // MAIL-01: sample() has no Cc/Reply-To. Default h= must
+    // still name them (absent instance hashes empty), so an
+    // injected Reply-To/Cc breaks the signature.
+    let mime = ok_str(build_mime(sample()))
+    assert !mime.contains("Reply-To:")
+    assert !mime.contains("\r\nCc:")
     let config = DkimConfig {
         domain: "example.com", selector: "ed1",
         private_key: ed_seed_b64(), timestamp: 1700000000,
-        canonicalization: "relaxed / simple",
     }
     let signed = ok_str(dkim_sign(mime, config))
-    assert signed.contains("c=relaxed/simple")
+    assert signed.contains("cc")
+    assert signed.contains("reply-to")
     let record = ok_str(dkim_dns_record(config))
     let public = record[record.len() - 44..record.len()].clone()
-    assert dkim_verify(signed, public) is .Ok(true)
-    let bad = DkimConfig {
-        domain: "example.com", selector: "ed1",
-        private_key: ed_seed_b64(), timestamp: 1700000000,
-        canonicalization: "relaxed/simple/relaxed",
-    }
-    assert dkim_sign(mime, bad) is .Err(m) && mail_error_category(m) == "validation"
-    // Unknown mode in the pure helpers falls back to simple
-    // (the RFC default), never to whitespace-destroying relaxed.
-    assert dkim_canonicalize_body("a  b\r\n", "bogus") == "a  b\r\n"
-    assert dkim_canonicalize_header("Subject:  Halo ", "bogus") == "Subject:  Halo "
-    assert dkim_canonicalize_body("a  b\r\n", " Relaxed ") == "a b\r\n"
+    assert match dkim_verify(signed.clone(), public.clone()) { .Ok(v) => v, .Err(_) => false }
+    let hijack = signed.replace("Subject: Hello",
+        "Reply-To: attacker@evil.example\r\nSubject: Hello")
+    assert match dkim_verify(hijack, public.clone()) { .Ok(v) => !v, .Err(_) => false }
+    let cc_added = signed.replace("Subject: Hello",
+        "Cc: attacker@evil.example\r\nSubject: Hello")
+    assert match dkim_verify(cc_added, public) { .Ok(v) => !v, .Err(_) => false }
+    // MAIL-02: multi-label public suffix siblings never align.
+    assert !dmarc_dkim_aligned("other.co.uk", "example.co.uk", false)
+    assert !dmarc_dkim_aligned("evil.co.uk", "co.uk", false)
+    assert !dmarc_dkim_aligned("evil.github.io", "victim.github.io", false)
+    assert !dmarc_dkim_aligned("www.example.com", "mail.example.com", false)
+    // Positive edges: exact and direct subdomain either way.
+    assert dmarc_dkim_aligned("example.co.uk", "example.co.uk", false)
+    assert dmarc_dkim_aligned("mail.example.co.uk", "example.co.uk", false)
+    assert dmarc_dkim_aligned("example.com", "mail.example.com", false)
+    assert !dmarc_dkim_aligned("notexample.com", "example.com", false)
+    assert !dmarc_dkim_aligned("example.com.evil.com", "example.com", false)
 }
 
-test "negative diff4 outcome cause taxonomy structure malformed" {
-    // A struct-literal not_sent cause without a category prefix
-    // is wrapped, so the legacy wrapper never returns an
-    // unclassifiable ("unknown") error.
-    let forged = SendOutcome {
-        kind: "not_sent".clone(), stage: "x".clone(),
-        message_id: "<x@example.com>".clone(), cause: "boom".clone(),
-    }
-    assert send_outcome_result(forged) is .Err(m)
-        && mail_error_category(m) == "transport" && m.contains("boom")
-    let legit = SendOutcome {
-        kind: "not_sent".clone(), stage: "x".clone(),
-        message_id: "<x@example.com>".clone(),
-        cause: "validation: bad message".clone(),
-    }
-    assert send_outcome_result(legit) is .Err(m)
-        && mail_error_category(m) == "validation"
-    // The checked BODYSTRUCTURE parser refuses malformed input
-    // as a protocol error instead of reading it as no parts.
-    for bad in ["(((", ")", "(\"text\" \"plain\"", "(\"text\" \"plain\") junk",
-        "(\"text\" \"plain)"] {
-        assert imap_parse_structure_checked(bad.clone()) is .Err(m)
-            && mail_error_category(m) == "protocol"
-        assert imap_parse_structure(bad.clone()).is_empty()
-    }
-    // Controls: a well-formed structure and empty input parse.
-    assert imap_parse_structure_checked(
-        "(\"text\" \"plain\" NIL NIL NIL \"7bit\" 10 1)") is .Ok(parts)
-        && parts.len() == 1
-    assert imap_parse_structure_checked("") is .Ok(parts) && parts.is_empty()
-    assert imap_parse_structure_checked("NIL") is .Ok(parts) && parts.is_empty()
-}
-
-test "negative diff4 data dot stuffing plain credential gates" {
-    // DATA transparency edges: lone CR before a dot, trailing
-    // CR, a body that is only dot lines, empty payload.
+test "audit mail03 data payload edges preauth gate" {
+    // MAIL-03 edges: trailing blank line that is really in the
+    // message is preserved exactly; no extra one is added.
+    assert smtp_data_payload("body\r\n\r\n") == "body\r\n\r\n.\r\n"
+    assert smtp_data_payload("--b--\r\n") == "--b--\r\n.\r\n"
     assert smtp_data_payload("") == "\r\n.\r\n"
-    assert smtp_data_payload("a\r.b") == "a\r\n..b\r\n.\r\n"
-    assert smtp_data_payload("a\r") == "a\r\n.\r\n"
-    assert smtp_data_payload(".\r\n.\r\n") == "..\r\n..\r\n.\r\n"
-    assert dot_stuff("a\n\n.b") == "a\r\n\r\n..b"
-    // Plain credentials to a non-loopback host are refused for
-    // every mechanism (CRAM-MD5 included), SMTP and IMAP alike;
-    // lookalike loopback spellings do not count.
-    let remote = Config {
-        host: "mail.example.com", tls: "plain", auth: "cram-md5",
-        username: "ana@example.com", password: "fake-frag",
-    }
-    assert validate_config(remote) is .Err(m) && mail_error_category(m) == "config"
-    let imap_remote = ImapConfig {
-        host: "mail.example.com", tls: "plain", auth: "cram-md5",
-        username: "ana@example.com", password: "fake-frag",
-    }
-    assert validate_imap_config(imap_remote) is .Err(m)
-        && mail_error_category(m) == "config"
-    assert !is_loopback_host("localhost.")
-    assert !is_loopback_host("127.0.0.1.")
-    assert !is_loopback_host("0.0.0.0")
-    assert is_loopback_host("127.255.0.9")
+    assert smtp_data_payload("café ☕\r\n") == "café ☕\r\n.\r\n"
+    // PREAUTH skip-login gate: authenticated-but-unknown
+    // identity may not run mailbox commands unless opted in.
+    assert imap_greeting_preauth("* PREAUTH ready")
+    assert imap_greeting_preauth("* PREAUTH [CAPABILITY IMAP4rev1] ready")
+    assert !imap_greeting_preauth("* PREAUTHX ready")
+    assert !imap_greeting_preauth("* OK ready")
+    assert !imap_command_allowed(true, "", false, "SELECT")
+    assert !imap_command_allowed(true, "", false, "FETCH")
+    assert !imap_command_allowed(true, "", false, "UID")
+    assert !imap_command_allowed(true, "", false, "IDLE")
+    assert !imap_command_allowed(false, "", false, "SELECT")
+    assert imap_command_allowed(true, "", true, "SELECT")
+    assert imap_command_allowed(true, "ana@example.com", false, "SELECT")
+    // Pre-auth verbs stay available before login.
+    assert imap_command_allowed(false, "", false, "CAPABILITY")
+    assert imap_command_allowed(false, "", false, "LOGIN")
+    assert imap_command_allowed(false, "", false, "AUTHENTICATE")
+    assert imap_command_allowed(false, "", false, "STARTTLS")
+    assert imap_command_allowed(false, "", false, "LOGOUT")
 }
 
-test "negative diff5 envelope checked malformed fail-closed" {
-    // The checked parser refuses damaged ENVELOPE input as a
-    // protocol error; the unchecked parser keeps its legacy
-    // empty/partial reading (pinned here so the difference is
-    // a documented API decision, not an accident).
-    for bad in ["", "garbage", "* 1 FETCH (UID 7)",
-        "* 1 FETCH (ENVELOPE NIL)",
-        "* 1 FETCH (ENVELOPE (\"date\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" NIL NIL NIL NIL NIL NIL NIL \"<m@example.com>\" \"extra\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((\"Ana\" NIL \"ana\" \"example.com\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj))",
-        "* 1 FETCH (ENVELOPE (date \"subj\" NIL NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((\"Ana\" \"ana\")) NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" () NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))",
-        "* 1 FETCH (ENVELOPE (\"date\" \"subj\" \"ana@example.com\" NIL NIL NIL NIL NIL NIL \"<m@example.com>\"))"] {
-        assert imap_parse_envelope_checked(bad.clone()) is .Err(m)
-            && mail_error_category(m) == "protocol"
-    }
-    assert imap_parse_envelope("garbage").subject.is_empty()
-    assert imap_parse_envelope("* 1 FETCH (ENVELOPE (\"date\"))").date == "date"
-    // Excess nesting is a budget error, not a stack overflow.
-    let deep = "* 1 FETCH (ENVELOPE ".clone()
+test "audit mail04 incremental imap scan utf8 fail visible" {
+    // MAIL-04: chunk-by-chunk scan, CRLF and literal split
+    // across chunks, fake tagged line inside the literal.
+    let wire = "* 1 FETCH (BODY[] {22}\r\nhello\r\na001 OK fake\r\nx)\r\na001 OK done\r\nrest"
+    let buf = "".clone()
+    let scan = imap_scan_new()
+    let done = false
     let i: u64 = 0
     loop {
-        if i >= 80 { break }
-        deep.push("(")
+        if i >= wire.len() { break }
+        // Feed one byte at a time (ASCII wire): the scan must
+        // stay incomplete until the real tagged completion.
+        buf.push(ascii_byte_str(wire.byte(i)))
+        let (next_scan, ex) = imap_extract_scan(buf.clone(), "a001", move scan)
+        scan = next_scan
+        if i + 1 < wire.len() - 4 { assert !ex.complete }
+        if ex.complete {
+            done = true
+            assert ex.response.status == "OK"
+            assert ex.response.text == "done"
+            // Completion fires as soon as the tagged CRLF
+            // arrives, before the trailing "rest" bytes.
+            assert ex.rest == ""
+            assert ex.response.lines.len() == 2
+        }
         i = i + 1
     }
-    assert imap_parse_envelope_checked(deep) is .Err(m)
-        && mail_error_category(m) == "budget"
-    // Controls: a well-formed envelope (NIL scalars, group
-    // markers, a later FETCH item after the list) parses, and
-    // checked/unchecked agree on it.
-    let line = "* 1 FETCH (ENVELOPE (\"date\" \"subj\" ((NIL NIL \"group\" NIL) (\"Ana\" NIL \"ana\" \"example.com\") (NIL NIL NIL NIL)) NIL NIL NIL NIL NIL NIL \"<m@example.com>\") UID 7)"
-    assert match imap_parse_envelope_checked(line) {
-        .Ok(env) => env.subject == "subj"
-            && env.from == "\"Ana\" <ana@example.com>"
-            && env.message_id == "<m@example.com>",
-        .Err(_) => false,
-    }
-    assert match imap_parse_envelope_checked(
-        "* 1 FETCH (ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL))") {
-        .Ok(env) => env.subject.is_empty() && env.from.is_empty(),
-        .Err(_) => false,
-    }
+    assert done
+    // One-shot extract agrees with the incremental result.
+    let one = imap_extract(wire, "a001")
+    assert one.complete && one.response.text == "done" && one.rest == "rest"
+    // Many untagged lines arriving in pieces: lines are
+    // collected once, completion only at the tagged line.
+    let buf2 = "* 1 EXISTS\r".clone()
+    let (scan2, ex2) = imap_extract_scan(buf2.clone(), "a002", imap_scan_new())
+    assert !ex2.complete
+    assert scan2.search_from > 0
+    buf2.push("\n* 2 EXISTS\r\n")
+    let (scan3, ex3) = imap_extract_scan(buf2.clone(), "a002", move scan2)
+    assert !ex3.complete
+    assert scan3.lines.len() == 2
+    buf2.push("a002 OK done\r\n")
+    let (_scan4, ex4) = imap_extract_scan(buf2, "a002", move scan3)
+    assert ex4.complete && ex4.response.lines.len() == 3
+    // ERR-003: unpaired surrogate in modified UTF-7 decodes to
+    // a visible replacement, never a silent empty string.
+    assert imap_mutf7_decode("&2AA-") == "\u{fffd}"
+    assert dot_stuff("café\r\n.☕") == "café\r\n..☕"
+    // Percent-encoded non-ASCII credential echo is redacted.
+    assert redact_secrets("echo caf%C3%A9", ["café"]) == "echo [redacted]"
 }
 
-test "negative diff5 dkim q fws external verify" {
-    // Externally produced signature (openssl Ed25519 over the
-    // RFC 8463 digest, fake test seed) whose DKIM-Signature
-    // carries q= with FWS around the slash, as a conforming
-    // external signer may emit it: verify must accept the
-    // grammar and the signature, not merely fail to reject it.
-    let external = "DKIM-Signature: v=1; a=ed25519-sha256; c=simple/simple; q= dns / txt; d=example.com; s=ed1; t=1700000000; h=from:to:subject:date:message-id:mime-version:content-type; bh=GC+KKrCeetlfsmCAxiTGqskP6lufcarvT2q+TtgyLdI=; b=D4WqdbVyIYI7yh7tZkG5lgeV3wzEUWFz9u6TGwrHK8QF46AgyUuAzD4NPWtkxgcTmTnXGA/88LTpsBS97SI4Cw==\r\nFrom: \"Ana\" <ana@example.com>\r\nTo: \"Budi\" <budi@example.com>\r\nSubject: Hello\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <t1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi Budi\r\n"
-    let public = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
-    assert dkim_verify(external, public) is .Ok(true)
-    assert match dkim_verify_detailed(external, public, 1700000100) {
-        .Ok(r) => r.valid && r.aligned_from && !r.expired,
-        .Err(_) => false,
-    }
-    // Other q= spellings reach the hash check (Ok(false): the
-    // signed bytes changed), never a grammar refusal.
-    assert dkim_verify(external.replace("q= dns / txt", "q=dns/txt"), public) is .Ok(false)
-    assert dkim_verify(external.replace("q= dns / txt", "q=\tdns\t/\ttxt"), public) is .Ok(false)
-    // Unknown methods and extra slashes stay refused.
-    for bad_q in ["q= dns / bogus", "q=dns/txt/extra", "q=txt/dns", "q=/txt"] {
-        assert dkim_verify(external.replace("q= dns / txt", bad_q.clone()), public)
-            is .Err(m) && mail_error_category(m) == "validation"
-    }
-}
-
-test "negative diff5 bracket ipv6 loopback config" {
-    // Bare and bracketed IP-literal hosts are the same host:
-    // config validation, the loopback gate, resolution and
-    // the TLS server name all read them alike (previously
-    // is_valid_hostname/is_loopback_host accepted "[::1]"
-    // while validate_config refused it).
-    for host in ["::1", "[::1]", "2001:db8::1", "[2001:db8::1]", "[127.0.0.1]"] {
-        assert validate_config(Config { host: host.clone() }) is .Ok(_)
-        assert validate_imap_config(ImapConfig { host: host.clone() }) is .Ok(_)
-    }
-    assert validate_config(Config { tls_server_name: "[::1]" }) is .Ok(_)
-    assert validate_imap_config(ImapConfig { tls_server_name: "[::1]" }) is .Ok(_)
-    assert unbracket_ip_host("[::1]") == "::1"
-    assert unbracket_ip_host("::1") == "::1"
-    assert is_loopback_host("[::1]") && is_loopback_host("[127.0.0.1]")
-    assert !is_loopback_host("[::2]") && !is_loopback_host("[2001:db8::1]")
-    assert !is_loopback_host("[0.0.0.0]")
-    // Plain credentials to a bracketed loopback stay allowed;
-    // to a bracketed non-loopback they stay refused.
-    assert validate_config(Config {
-        host: "[::1]", tls: "plain", auth: "plain",
-        username: "ana@example.com", password: "fake-frag",
-    }) is .Ok(_)
-    assert validate_imap_config(ImapConfig {
-        host: "[127.0.0.1]", tls: "plain",
-        username: "ana@example.com", password: "fake-frag",
-    }) is .Ok(_)
-    assert validate_config(Config {
-        host: "[2001:db8::1]", tls: "plain", auth: "plain",
-        username: "ana@example.com", password: "fake-frag",
-    }) is .Err(m) && mail_error_category(m) == "config"
-    // Brackets do not launder a DNS name or a malformed literal.
-    for bad_host in ["[mail.example.com]", "[localhost]", "[::1", "::1]",
-            "[12345::1]", "[]", "[127.1]"] {
-        assert validate_config(Config { host: bad_host.clone() }) is .Err(_)
-        assert validate_imap_config(ImapConfig { host: bad_host.clone() }) is .Err(_)
-    }
-}

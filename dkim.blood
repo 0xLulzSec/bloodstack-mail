@@ -36,7 +36,7 @@ pub struct DkimConfig {
 
 // Append a whole string to a byte buffer. Byte-at-a-time loops
 // over user text must accumulate in Bytes and push_byte each
-// byte: slicing s[i..i+1] splits a multi-byte UTF-8 scalar and
+// byte: slicing one byte at a time splits a UTF-8 scalar and
 // panics / corrupts the value.
 fn push_str_bytes(mut buf: std.bytes.Bytes, s: str) {
     let i: u64 = 0
@@ -757,40 +757,28 @@ pub fn rsa_verify_sha256(public_key: str, data: Vec<u8>, signature: Vec<u8>) -> 
 // ---------- DKIM canonicalization ----------
 
 fn split_canon(canon: str) -> Result<(str, str), str> {
-    // RFC 6376 c-tag grammar allows FWS around the slash
-    // ("relaxed / simple"); a conforming signer may emit it, so
-    // each side is trimmed before the allowlist check. Anything
-    // else (extra slashes, unknown names) is still refused.
     let c = lower(canon.trim())
     if c.is_empty() { return .Ok(("simple", "simple")) }
     let parts = c.split("/")
     if parts.len() == 1 {
-        let only = parts[0].trim().clone()
-        if only == "simple" || only == "relaxed" {
-            return .Ok((only, "simple"))
+        if parts[0] == "simple" || parts[0] == "relaxed" {
+            return .Ok((parts[0].clone(), "simple"))
         }
         return .Err("validation: unknown DKIM canonicalization: ${canon}")
     }
-    if parts.len() == 2 {
-        let head = parts[0].trim().clone()
-        let body = parts[1].trim().clone()
-        if (head == "simple" || head == "relaxed")
-            && (body == "simple" || body == "relaxed") {
-            return .Ok((head, body))
-        }
+    if parts.len() == 2
+        && (parts[0] == "simple" || parts[0] == "relaxed")
+        && (parts[1] == "simple" || parts[1] == "relaxed") {
+        return .Ok((parts[0].clone(), parts[1].clone()))
     }
     .Err("validation: unknown DKIM canonicalization: ${canon}")
 }
 
 // Canonicalize a body (everything after the blank line).
-// mode is "simple" or "relaxed"; any other value falls back to
-// "simple", the RFC 6376 default -- never to "relaxed", whose
-// whitespace destruction would silently change the hash input
-// for a caller who merely mistyped the mode. (The sign/verify
-// paths validate the mode strictly via split_canon first.)
+// mode is "simple" or "relaxed".
 pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
     let flat = to_crlf(body)
-    if lower(mode.trim()) != "relaxed" {
+    if lower(mode) == "simple" {
         let lines = flat.split("\r\n")
         let end = lines.len()
         loop {
@@ -827,7 +815,7 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
             }
             i = i + 1
         }
-        kept.push(squeezed.to_str() ?? "")
+        kept.push(utf8_or_replacement(squeezed))
     }
     let end = kept.len()
     loop {
@@ -846,11 +834,9 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
 }
 
 // Canonicalize one header field given as "Name: value" possibly
-// folded over several lines, without the trailing CRLF. An
-// unknown mode falls back to "simple" (see
-// dkim_canonicalize_body), never to "relaxed".
+// folded over several lines, without the trailing CRLF.
 pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
-    if lower(mode.trim()) != "relaxed" {
+    if lower(mode) == "simple" {
         return to_crlf(raw)
     }
     let colon = find_opt(raw, ":", 0)
@@ -873,7 +859,7 @@ pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
         }
         i = i + 1
     }
-    "${name}:${squeezed.to_str() ?? ""}"
+    "${name}:${utf8_or_replacement(squeezed)}"
 }
 
 struct RawHeader {
@@ -1133,18 +1119,18 @@ pub fn dkim_dns_record(config: DkimConfig) -> Result<str, str> {
     .Ok("v=DKIM1; k=ed25519; p=${base64(public)}")
 }
 
-fn dkim_default_headers(headers: Vec<RawHeader>) -> Vec<str> {
-    let wanted: Vec<str> = [
+// Default signed headers: every singleton below is named in
+// h= whether present or not. An absent name hashes as the
+// empty string (RFC 6376 5.4, see dkim_header_blob), so a
+// Cc/Reply-To/Subject/... added in transit to a message that
+// had none changes the hash input and breaks the signature
+// instead of riding a valid aligned signature (reply
+// hijacking). Naming only present headers left that hole.
+fn dkim_default_headers() -> Vec<str> {
+    [
         "from", "to", "cc", "reply-to", "subject", "date",
         "message-id", "mime-version", "content-type",
     ]
-    let present = Vec.new<str>()
-    for name in wanted {
-        for h in headers {
-            if h.name == name { present.push(name.clone()); break }
-        }
-    }
-    present
 }
 
 // Sign a complete RFC 5322 message. Returns the message with a
@@ -1192,7 +1178,7 @@ pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
         return .Err("validation: DKIM expires precedes timestamp")
     }
     let names = if config.headers.is_empty() {
-        dkim_default_headers(headers)
+        dkim_default_headers()
     } else {
         let list = Vec.new<str>()
         for n in config.headers { list.push(lower(n.trim())) }
@@ -1313,9 +1299,12 @@ pub struct DkimVerifyResult {
     selector: str = "",
     identity: str = "",
     // True only when the From header domain equals d= exactly
-    // (strict alignment, wave24 hh13: no PSL in this package, so
-    // the relaxed two-label heuristic must never be the default
-    // -- victim.co.uk vs attacker.co.uk would align). Ok(true) from
+    // (strict alignment: no PSL in this package, so a relaxed
+    // heuristic must never be the default -- victim.co.uk vs
+    // attacker.co.uk would align). The relaxed helper
+    // dmarc_dkim_aligned(strict=false) is fail-closed instead:
+    // direct subdomain relationship only, siblings never align.
+    // Ok(true) from
     // dkim_verify alone never proves the From is authentic:
     // check this (and expiry) or use DMARC evaluation.
     aligned_from: bool = false,
@@ -1373,23 +1362,68 @@ fn strip_one_trailing_dot(d: str) -> str {
 
 // DMARC DKIM alignment (RFC 7489): strict requires the From
 // domain to equal d= exactly (one trailing root dot is the same
-// domain). strict=false is a HEURISTIC-UNSAFE approximation of
-// relaxed alignment as the last two labels: there is no
-// public-suffix list in this package, so it aligns different
+// domain). strict=false is a fail-closed approximation of relaxed
+// alignment: there is no public-suffix list in this package, and
+// approximating relaxed as the last two labels aligned different
 // organizations under multi-label suffixes (victim.co.uk vs
-// attacker.co.uk, tenant.github.io pairs). It is never used by
-// dkim_verify_detailed (aligned_from is strict); callers who
-// need relaxed must bring their own PSL organizational-domain
-// check. Invalid domains never align.
+// attacker.co.uk, tenant.github.io pairs). Relaxed here means one
+// domain equals or is a subdomain of the other, and the shorter
+// domain must not itself be a known public suffix (d=co.uk never
+// aligns From evil.co.uk). Sibling subdomains of one organization
+// therefore do NOT align; sign with d= at the organizational
+// domain, or evaluate DMARC with a real PSL in the caller.
+// dkim_verify_detailed never uses relaxed (aligned_from is
+// strict). Invalid domains never align.
 pub fn dmarc_dkim_aligned(from_domain: str, dkim_domain: str, strict: bool) -> bool {
     let from_d = strip_one_trailing_dot(lower(from_domain.trim()))
     let dkim_d = strip_one_trailing_dot(lower(dkim_domain.trim()))
     if !dkim_domain_ok(from_d) || !dkim_domain_ok(dkim_d) { return false }
     if strict { return from_d == dkim_d }
-    let from_labels = from_d.split(".")
-    let dkim_labels = dkim_d.split(".")
-    from_labels[from_labels.len() - 2] == dkim_labels[dkim_labels.len() - 2]
-        && from_labels[from_labels.len() - 1] == dkim_labels[dkim_labels.len() - 1]
+    if from_d == dkim_d { return true }
+    // The shorter domain must not itself be a public suffix:
+    // d=co.uk must not align From evil.co.uk, and d=github.io
+    // must not align a tenant subdomain. Without a full PSL
+    // this is a known-suffix list plus the ccTLD second-level
+    // pattern (co/com/org/ac/gov/... under a two-letter TLD);
+    // anything not listed still only aligns by direct
+    // subdomain relationship, never by shared tail labels.
+    let shorter = if from_d.len() < dkim_d.len() { from_d.clone() } else { dkim_d.clone() }
+    if dkim_is_public_suffix(shorter) { return false }
+    from_d.ends_with(".${dkim_d}") || dkim_d.ends_with(".${from_d}")
+}
+
+fn dkim_is_public_suffix(d: str) -> bool {
+    let known: Vec<str> = [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+        "sch.uk", "nhs.uk", "police.uk", "ltd.uk", "plc.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+        "co.nz", "org.nz", "net.nz", "ac.nz", "govt.nz", "school.nz",
+        "com.br", "com.cn", "com.tw", "com.hk", "com.sg", "com.my",
+        "co.id", "or.id", "ac.id", "sch.id", "go.id", "web.id", "my.id",
+        "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "ad.jp", "ed.jp",
+        "co.kr", "or.kr", "ne.kr", "ac.kr", "go.kr",
+        "com.mx", "com.ar", "com.co", "com.pe", "com.ve", "com.ec",
+        "co.in", "com.in", "firm.in", "net.in", "org.in", "ac.in", "gov.in",
+        "co.za", "org.za", "net.za", "ac.za", "gov.za",
+        "com.pl", "com.tr", "com.vn", "com.ph", "com.pk", "com.bd",
+        "com.np", "com.lk", "com.eg", "com.sa", "com.ae", "com.qa",
+        "com.kw", "com.ng", "com.gh", "com.ke", "co.ke", "co.tz",
+        "github.io", "gitlab.io", "herokuapp.com", "appspot.com",
+        "blogspot.com", "wordpress.com", "netlify.app", "vercel.app",
+        "pages.dev", "workers.dev", "firebaseapp.com",
+        "azurewebsites.net", "cloudfront.net", "s3.amazonaws.com",
+        "k12.ca.us", "k12.ak.us", "k12.al.us", "k12.az.us", "k12.ar.us",
+    ]
+    if known.contains(d) { return true }
+    let labels = d.split(".")
+    if labels.len() == 2 && labels[1].len() == 2 {
+        let sld: Vec<str> = ["co", "com", "org", "net", "ac", "gov",
+            "edu", "sch", "mil", "me", "or", "ne", "ad", "ed", "go",
+            "gr", "lg", "gv", "gouv", "asso", "nom", "info", "biz",
+            "name", "pro", "int", "res", "tc", "gc", "gn", "ge"]
+        if sld.contains(labels[0]) { return true }
+    }
+    false
 }
 
 // Verify the DKIM-Signature header against a public key as
@@ -1457,13 +1491,7 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
     if seen.contains("l") {
         return .Err("validation: DKIM l= body-length tag is not accepted")
     }
-    // q-tag grammar also allows FWS around the slash
-    // ("dns / txt"); trim each side, allowlist the pair.
-    let q_raw = lower(dkim_tag(tags, "q"))
-    let q_parts = q_raw.split("/")
-    let q = if q_parts.len() == 2 {
-        "${q_parts[0].trim()}/${q_parts[1].trim()}"
-    } else { q_raw.clone() }
+    let q = lower(dkim_tag(tags, "q"))
     if !q.is_empty() && q != "dns/txt" {
         return .Err("validation: unsupported DKIM q= method: ${q}")
     }
