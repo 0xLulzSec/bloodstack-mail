@@ -1,5 +1,7 @@
 # bloodstack-mail
 
+Status: Published (pre-release) — not Shipped, not production-ready (no tag, release, or shipped gate yet); experimental, API may change.
+
 An SMTP and IMAP client with a MIME builder and DKIM signing in
 **pure Blood Lang**. Send text and HTML mail with attachments and
 inline images over STARTTLS or implicit TLS, many messages per
@@ -107,7 +109,7 @@ strings in the rendered MIME are delimiters. Nested
 
 | Field | Default | Meaning |
 |---|---|---|
-| `host` | `127.0.0.1` | DNS name, IPv4 or IPv6 literal; every resolved address is tried |
+| `host` | `127.0.0.1` | DNS name, IPv4 or IPv6 literal (bracketed IP-literal form such as `[::1]` also accepted and read as the same host); every resolved address is tried |
 | `port` | `587` | submission port |
 | `username` / `password` | empty | empty username skips AUTH; password/token without username is a config error |
 | `allow_insecure_plain` | `false` | opt-in: credentials over `plain` to a non-loopback host (default: loopback only) |
@@ -166,7 +168,12 @@ left empty on the send path, the boundary and Message-ID are random).
 - Non-ASCII bodies are base64 with `charset=utf-8`; non-ASCII subjects
   and display names use RFC 2047 encoded-words.
 - Bcc addresses receive the mail through the envelope and never appear
-  in headers.
+  in headers. The envelope itself is deduplicated
+  (`envelope_recipients`): the same mailbox listed in To and Bcc (or
+  twice in To, in any case) gets exactly one `RCPT TO`, first
+  occurrence wins, while the headers still render every listed
+  address. The mock dialogue and the real send path share this, so
+  they cannot drift.
 - Every header-bound field is checked before sending: From, To, Cc,
   Bcc and Reply-To (display name and address), subject, date,
   message-id, custom headers, attachment filename, content type and
@@ -181,7 +188,10 @@ left empty on the send path, the boundary and Message-ID are random).
   config `host`/`helo`/`tls_server_name` must be an LDH hostname
   (no underscore or wildcard; `xn--` labels must be well-formed
   punycode), a canonical IPv4 address (no inet_aton shorthand
-  such as `127.1` or `0177.0.0.1`), or a strict IPv6 literal.
+  such as `127.1` or `0177.0.0.1`), or a strict IPv6 literal
+  (bare `::1` or bracketed `[::1]`; brackets around a DNS name
+  stay invalid, and the loopback/plain-credential gate reads
+  both spellings alike).
   SMTP replies are framed by CRLF only -- bare LF/CR, control
   bytes and bidi characters in a reply are protocol errors, an
   enhanced status code whose class contradicts the reply code
@@ -249,7 +259,20 @@ Legacy `send`/`smtp_send`/`send_many` remain as lossy wrappers:
 an ambiguous outcome becomes an `ambiguous: ... message_id=...`
 error naming the ID. `retryable` is false for validation/config
 `not_sent` outcomes (retrying the identical message can never
-succeed) and true for transport/budget ones.
+succeed) and true for transport/budget ones. The outcome
+invariant is enforced, not just documented: the constructors
+reclassify a reply that contradicts the requested kind (a 552
+handed to the accepted constructor is `rejected`, a 250 handed
+to the rejected constructor is `accepted`, any other code is
+`ambiguous`), `classify_data_outcome` with no terminator started
+is always `not_sent` whatever stray code it is given, and a
+struct-literal outcome whose kind contradicts its code (or
+whose kind is unknown) is a protocol error in the legacy
+wrapper, never read at face value -- a refused message cannot
+read as sent. Stage, message-id and cause text are sanitized
+in wrapper errors so they cannot inject a second log line, and
+a `not_sent` cause without a category prefix is wrapped as
+`transport:` so every returned error stays classifiable.
 
 Per-item caps (25 MiB message, 1000 recipients, ...) are joined by
 an aggregate `MailBudget`: one session/batch charges `wire_out`,
@@ -386,7 +409,17 @@ from/sender/reply-to/to/cc/bcc, in-reply-to, message-id, with
 RFC 2047 encoded-words decoded), and `"structure"` (raw
 BODYSTRUCTURE in `.structure`, flattened leaf parts in `.parts`:
 type, subtype, encoding, size, filename, disposition), over a
-sequence set such as `"1"`, `"1:5"`, or `"2,4,9"`. FETCH always asks
+sequence set such as `"1"`, `"1:5"`, or `"2,4,9"`. In a parsed
+ENVELOPE, group start/end markers (mailbox = group name, host
+`NIL`) and any other hostless entry are not mailboxes and never
+surface as invented recipients; only entries whose mailbox/host
+pair forms one valid addr-spec are rendered. The pure
+`imap_parse_envelope` is lossy (absent/malformed input reads as
+an empty or partial `Envelope`); `imap_parse_envelope_checked`
+is the fail-closed variant, reporting a missing ENVELOPE item,
+a field count other than ten, an unterminated quote, unbalanced
+parentheses or a misshapen address entry as a `protocol:` error
+(excess nesting/size as `budget:`). FETCH always asks
 for UID, FLAGS and RFC822.SIZE (`.size`) and uses `BODY.PEEK`, so
 reading mail does not set the `\Seen` flag. Pull one header out of a
 header block with `imap_header_value(headers, "Subject")`, or
@@ -481,9 +514,12 @@ replies and return every line sent. The IMAP side has the same
 shape: `imap_quote`, the `imap_*_cmd` builders, `imap_extract`
 (literal-aware response framing), `imap_parse_capabilities`,
 `imap_parse_list`, `imap_parse_select`, `imap_parse_search`,
-`imap_parse_fetch`, `imap_parse_envelope`, `imap_parse_structure`,
-`imap_parse_status`, `imap_header_value`, and the modified UTF-7
-pair.
+`imap_parse_fetch`, `imap_parse_envelope`, `imap_parse_structure`
+(plus the checked variants `imap_parse_envelope_checked` and
+`imap_parse_structure_checked`, which report malformed ENVELOPE /
+BODYSTRUCTURE input as a `protocol:` error instead of an empty
+or partial result), `imap_parse_status`, `imap_header_value`, and the
+modified UTF-7 pair.
 
 ## Limits
 
@@ -495,7 +531,11 @@ pair.
   only, no other SASL mechanisms (no SCRAM, DIGEST-MD5, or
   EXTERNAL).
 - DKIM covers rsa-sha256 and ed25519-sha256 with simple/relaxed
-  canonicalization; no rsa-sha1 (deprecated by RFC 8301), no `l=`
+  canonicalization (FWS around the `c=`/`q=` slash, as in
+  `c=relaxed / simple`, is accepted per the RFC 6376 grammar;
+  the pure `dkim_canonicalize_*` helpers fall back to `simple`,
+  the RFC default, for an unknown mode rather than guessing
+  `relaxed`); no rsa-sha1 (deprecated by RFC 8301), no `l=`
   body-length tag, no `z=` copied headers, and verification checks
   one signature against a caller-supplied key — no DNS lookup or
   DMARC evaluation. The RSA private operation is not constant-time;
@@ -556,9 +596,10 @@ pair.
 
 ```bash
 blood check
-blood test    # 128 tests, including deterministic SMTP/IMAP parser
-              # fuzz and reply/message budget caps (fuzz_tests.blood);
-              # the live tests are env-gated, see tests.blood
+blood test    # 134 tests declared in source (131 in tests.blood +
+              # 3 in fuzz_tests.blood), including deterministic
+              # SMTP/IMAP parser fuzz; 10 are env-gated live tests
+              # (vacuous without env), see tests.blood
 cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogues
 ```
 
@@ -606,4 +647,4 @@ language.
 
 ## License
 
-MIT.
+MIT for this package's own code. SPDX-License-Identifier: MIT. See LICENSE. NOTICE is not yet present: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (allow_ffi: true) has not been published yet and must land before the first tag; "MIT" above does not by itself describe those dependencies' licenses.

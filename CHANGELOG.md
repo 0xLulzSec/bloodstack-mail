@@ -5,6 +5,57 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+- Surface honesty: not Shipped / not production-ready; NOTICE absent (tracked, pre-tag blocker); test count labelled 134 declared (131 + 3 fuzz, 10 env-gated live), no passed count claimed. Historical r4-era "105 tests" entry below is history, not the current count.
+- Differential residual fixes (diff5): new additive
+  `imap_parse_envelope_checked` fails closed on malformed
+  ENVELOPE input (missing item, field count other than ten,
+  unterminated quote, unbalanced parentheses, atom scalars,
+  misshapen address entries) as a `protocol:`/`budget:` error
+  instead of the unchecked parser's empty/partial `Envelope`
+  (legacy unchecked behaviour unchanged -- API decision:
+  additive checked variant, no breaking change). Bracketed
+  IP-literal config hosts (`[::1]`, `[127.0.0.1]`) are now
+  accepted by SMTP/IMAP config validation and read as the
+  same host by the loopback/plain-credential gate, address
+  resolution and the TLS server name, matching
+  `is_valid_hostname`/`is_loopback_host`; brackets around a
+  DNS name stay invalid. An externally produced DKIM
+  signature carrying `q= dns / txt` (FWS around the slash)
+  is now covered by a verify test. Three named negative
+  tests (`negative diff5 ...`).
+- Envelope/outcome/ENVELOPE invariants (previously undocumented
+  here): the SMTP envelope is deduplicated case-insensitively
+  (`envelope_recipients`, first occurrence wins, shared by the
+  mock dialogue and the real send path), so a mailbox in both
+  To and Bcc gets one `RCPT TO` while headers still render
+  every listed address and Bcc stays envelope-only. The
+  `SendOutcome` constructors enforce their invariant (accepted
+  is exactly 250, rejected exactly 4xx/5xx, anything else
+  ambiguous; a struct-literal outcome contradicting its kind
+  is a protocol error in the legacy wrapper, and stage/
+  message-id/cause cannot inject a second log line). IMAP
+  ENVELOPE group start/end markers and other hostless entries
+  are not mailboxes and never surface as invented recipients.
+  Differential residual fixes: DKIM `c=`/`q=` values with FWS
+  around the slash (`relaxed / simple`, `dns / txt`) are
+  accepted per the RFC 6376 grammar instead of refused; the
+  pure `dkim_canonicalize_*` helpers fall back to `simple`
+  (the RFC default) for an unknown mode instead of silently
+  applying whitespace-destroying `relaxed`; a `not_sent`
+  outcome cause without a category prefix is wrapped as
+  `transport:` by the legacy wrapper, so every returned error
+  stays classifiable by `mail_error_category`;
+  `imap_parse_structure_checked` reports a malformed
+  BODYSTRUCTURE (unbalanced parentheses, unterminated quote,
+  trailing data) as a `protocol:` error instead of an empty
+  part list. Three named negative tests (`negative diff4 ...`),
+  including DATA dot-stuffing and plain-credential gate
+  controls. Breaking: malformed BODYSTRUCTURE input that
+  previously read as zero parts now errors in the checked
+  parser (the unchecked parser still returns an empty list).
+
 - Wave24 High IMAP + P0 lama (breaking where noted): SEARCH
   criteria validation is escape-aware and refuses malformed
   quoted-string escapes, so an escaped quote cannot hide a
@@ -110,7 +161,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   echoes; `LOCALHOST` resolves via the loopback special case
   (matching the case-insensitive plain-credential check) and the
   SMTP auth path re-checks the plain/loopback gate itself.
-  One named negative test (`negative diff r4 ...`), 105 tests.
+  One named negative test (`negative diff r4 ...`); 105 tests declared
+  at that point (historical, superseded by later additions — see
+  README for the current declared count).
   Breaking: raw SEARCH criteria using literal strings must quote
   the value; messages with duplicate Content-IDs or the newly
   reserved custom headers are refused.
@@ -268,7 +321,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   local mock SMTP server (`examples/mock_smtp.py`) for the live
   tests.
 
+- Tested with Blood 0.0.28.
+
 ## [0.1.0] - 2026-12-31
+
 
 ### Added
 

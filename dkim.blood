@@ -757,28 +757,40 @@ pub fn rsa_verify_sha256(public_key: str, data: Vec<u8>, signature: Vec<u8>) -> 
 // ---------- DKIM canonicalization ----------
 
 fn split_canon(canon: str) -> Result<(str, str), str> {
+    // RFC 6376 c-tag grammar allows FWS around the slash
+    // ("relaxed / simple"); a conforming signer may emit it, so
+    // each side is trimmed before the allowlist check. Anything
+    // else (extra slashes, unknown names) is still refused.
     let c = lower(canon.trim())
     if c.is_empty() { return .Ok(("simple", "simple")) }
     let parts = c.split("/")
     if parts.len() == 1 {
-        if parts[0] == "simple" || parts[0] == "relaxed" {
-            return .Ok((parts[0].clone(), "simple"))
+        let only = parts[0].trim().clone()
+        if only == "simple" || only == "relaxed" {
+            return .Ok((only, "simple"))
         }
         return .Err("validation: unknown DKIM canonicalization: ${canon}")
     }
-    if parts.len() == 2
-        && (parts[0] == "simple" || parts[0] == "relaxed")
-        && (parts[1] == "simple" || parts[1] == "relaxed") {
-        return .Ok((parts[0].clone(), parts[1].clone()))
+    if parts.len() == 2 {
+        let head = parts[0].trim().clone()
+        let body = parts[1].trim().clone()
+        if (head == "simple" || head == "relaxed")
+            && (body == "simple" || body == "relaxed") {
+            return .Ok((head, body))
+        }
     }
     .Err("validation: unknown DKIM canonicalization: ${canon}")
 }
 
 // Canonicalize a body (everything after the blank line).
-// mode is "simple" or "relaxed".
+// mode is "simple" or "relaxed"; any other value falls back to
+// "simple", the RFC 6376 default -- never to "relaxed", whose
+// whitespace destruction would silently change the hash input
+// for a caller who merely mistyped the mode. (The sign/verify
+// paths validate the mode strictly via split_canon first.)
 pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
     let flat = to_crlf(body)
-    if lower(mode) == "simple" {
+    if lower(mode.trim()) != "relaxed" {
         let lines = flat.split("\r\n")
         let end = lines.len()
         loop {
@@ -834,9 +846,11 @@ pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
 }
 
 // Canonicalize one header field given as "Name: value" possibly
-// folded over several lines, without the trailing CRLF.
+// folded over several lines, without the trailing CRLF. An
+// unknown mode falls back to "simple" (see
+// dkim_canonicalize_body), never to "relaxed".
 pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
-    if lower(mode) == "simple" {
+    if lower(mode.trim()) != "relaxed" {
         return to_crlf(raw)
     }
     let colon = find_opt(raw, ":", 0)
@@ -1443,7 +1457,13 @@ pub fn dkim_verify_detailed(mime: str, public_key: str, now_secs: u64) -> Result
     if seen.contains("l") {
         return .Err("validation: DKIM l= body-length tag is not accepted")
     }
-    let q = lower(dkim_tag(tags, "q"))
+    // q-tag grammar also allows FWS around the slash
+    // ("dns / txt"); trim each side, allowlist the pair.
+    let q_raw = lower(dkim_tag(tags, "q"))
+    let q_parts = q_raw.split("/")
+    let q = if q_parts.len() == 2 {
+        "${q_parts[0].trim()}/${q_parts[1].trim()}"
+    } else { q_raw.clone() }
     if !q.is_empty() && q != "dns/txt" {
         return .Err("validation: unsupported DKIM q= method: ${q}")
     }
