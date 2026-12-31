@@ -289,3 +289,206 @@ test "live send (env gated)" {
         }
     }
 }
+
+// ---------- IMAP ----------
+
+test "imap command builders" {
+    assert imap_tag(1) == "a001"
+    assert imap_tag(42) == "a042"
+    assert imap_tag(1000) == "a1000"
+    assert imap_quote("INBOX") == "\"INBOX\""
+    assert imap_quote("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert imap_login_cmd("a001", "ana@example.com", "s\"cret") == "a001 LOGIN \"ana@example.com\" \"s\\\"cret\"\r\n"
+    assert imap_list_cmd("a002", "", "*") == "a002 LIST \"\" \"*\"\r\n"
+    assert imap_select_cmd("a003", "Sent Items") == "a003 SELECT \"Sent Items\"\r\n"
+    assert imap_search_cmd("a004", "UNSEEN", false) == "a004 SEARCH UNSEEN\r\n"
+    assert imap_search_cmd("a004", "UNSEEN", true) == "a004 UID SEARCH UNSEEN\r\n"
+    let fetch = imap_fetch_cmd("a005", "1:2", "headers", false)
+    assert match fetch { .Ok(v) => v == "a005 FETCH 1:2 (UID FLAGS BODY.PEEK[HEADER])\r\n", .Err(_) => false }
+    assert imap_fetch_cmd("a005", "1", "bogus", false) is .Err(_)
+    assert imap_valid_seq_set("1")
+    assert imap_valid_seq_set("1:5")
+    assert imap_valid_seq_set("2,4,9")
+    assert imap_valid_seq_set("1:*")
+    assert !imap_valid_seq_set("")
+    assert !imap_valid_seq_set("1 2")
+    assert !imap_valid_seq_set("1,,2")
+    assert !imap_valid_seq_set("a")
+    assert imap_valid_criteria("UNSEEN")
+    assert !imap_valid_criteria("ALL\r\nLOGOUT")
+    assert !imap_valid_criteria("  ")
+}
+
+test "imap extract greeting and tagged" {
+    let greet = imap_extract("* OK [CAPABILITY IMAP4rev1] ready\r\nextra", "")
+    assert greet.complete
+    assert greet.response.status == "OK"
+    assert greet.rest == "extra"
+    let caps = imap_parse_capabilities(greet.response.lines)
+    assert imap_has_capability(caps, "IMAP4rev1")
+    let resp = imap_extract("* CAPABILITY IMAP4rev1 STARTTLS LOGINDISABLED\r\na001 OK done\r\nrest", "a001")
+    assert resp.complete
+    assert resp.response.status == "OK"
+    assert resp.response.text == "done"
+    assert resp.response.lines.len() == 2
+    assert resp.rest == "rest"
+    let caps2 = imap_parse_capabilities(resp.response.lines)
+    assert imap_has_capability(caps2, "STARTTLS")
+    assert imap_has_capability(caps2, "LOGINDISABLED")
+    assert !imap_has_capability(caps2, "IDLE")
+    let partial = imap_extract("* 2 EXISTS\r\n", "a002")
+    assert !partial.complete
+    let bad = imap_extract("a003 BAD unknown\r\n", "a003")
+    assert bad.complete && bad.response.status == "BAD"
+}
+
+test "imap extract literal cannot fake completion" {
+    // Body text contains a line that looks like the tagged reply
+    // and a brace block; only the real completion ends it.
+    let body = "line one\r\na009 OK fake\r\n{5}\r\nhello\r\n"
+    let wire = "* 2 FETCH (UID 102 FLAGS () BODY[TEXT] {${body.len()}}\r\n${body})\r\na009 OK fetch done\r\n"
+    let resp = imap_extract(wire, "a009")
+    assert resp.complete
+    assert resp.response.text == "fetch done"
+    let msgs = imap_parse_fetch(resp.response.lines, "body")
+    assert msgs.len() == 1
+    assert msgs[0].seq == 2
+    assert msgs[0].uid == 102
+    assert msgs[0].body == body
+    // Half a literal is not complete.
+    let half = imap_extract(wire[0..wire.len() - 30].clone(), "a009")
+    assert !half.complete
+}
+
+test "imap parse list" {
+    let lines: Vec<str> = [
+        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"",
+        "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"",
+        "* LIST (\\Noselect) NIL \"Archive\"",
+        "* LIST () \".\" INBOX.Archive",
+    ]
+    let boxes = imap_parse_list(lines)
+    assert boxes.len() == 4
+    assert boxes[0].name == "INBOX"
+    assert boxes[0].delimiter == "/"
+    assert boxes[0].flags.contains("\\HasNoChildren")
+    assert boxes[1].name == "Sent Items"
+    assert boxes[2].delimiter.is_empty()
+    assert boxes[3].name == "INBOX.Archive"
+    assert boxes[3].delimiter == "."
+}
+
+test "imap parse select and search" {
+    let lines: Vec<str> = [
+        "* 23 EXISTS",
+        "* 1 RECENT",
+        "* FLAGS (\\Answered \\Seen \\Deleted)",
+        "* OK [UIDVALIDITY 42] uids valid",
+        "* OK [UIDNEXT 103] next uid",
+        "* OK [UNSEEN 2] first unseen",
+        "a003 OK [READ-WRITE] select done",
+    ]
+    let info = imap_parse_select(lines, "a003 OK [READ-WRITE] select done", "INBOX")
+    assert info.exists == 23
+    assert info.recent == 1
+    assert info.uid_validity == 42
+    assert info.uid_next == 103
+    assert info.unseen == 2
+    assert info.flags.contains("\\Seen")
+    assert !info.read_only
+    let ro = imap_parse_select(lines, "a003 OK [READ-ONLY] examine done", "INBOX")
+    assert ro.read_only
+    let hits = imap_parse_search(["* SEARCH 2 5 9"])
+    assert hits.len() == 3 && hits[0] == 2 && hits[2] == 9
+    assert imap_parse_search(["* SEARCH"]).is_empty()
+}
+
+test "imap parse fetch headers and header value" {
+    let headers = "From: Ana <ana@example.com>\r\nSubject: Halo\r\nX-Long: baris pertama\r\n\tlanjutan baris\r\n\r\n"
+    let wire = "* 1 FETCH (UID 101 FLAGS (\\Seen) BODY[HEADER] {${headers.len()}}\r\n${headers})\r\na007 OK done\r\n"
+    let resp = imap_extract(wire, "a007")
+    assert resp.complete
+    let msgs = imap_parse_fetch(resp.response.lines, "headers")
+    assert msgs.len() == 1
+    assert msgs[0].uid == 101
+    assert msgs[0].flags.contains("\\Seen")
+    assert imap_header_value(msgs[0].headers, "subject") == "Halo"
+    assert imap_header_value(msgs[0].headers, "FROM") == "Ana <ana@example.com>"
+    assert imap_header_value(msgs[0].headers, "x-long") == "baris pertama lanjutan baris"
+    assert imap_header_value(msgs[0].headers, "x-absent").is_empty()
+}
+
+test "imap live against mock (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("IMAP_TEST_HOST") ?? ""
+        if !host.is_empty() {
+            let port_text: str = std.sys.Env.var("IMAP_TEST_PORT") ?? "10143"
+            let config = ImapConfig {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 10143 },
+                username: std.sys.Env.var("IMAP_TEST_USER") ?? "ana@example.com",
+                password: std.sys.Env.var("IMAP_TEST_PASS") ?? "secret",
+                tls: std.sys.Env.var("IMAP_TEST_TLS") ?? "plain",
+                tls_root_pem: std.sys.Env.var("IMAP_TEST_ROOT") ?? "",
+                tls_server_name: std.sys.Env.var("IMAP_TEST_NAME") ?? "",
+            }
+            let session = match imap_connect_login(config) {
+                .Ok(v) => v,
+                .Err(m) => {
+                    std.sys.Stdio.write_out("imap connect err: ${m}\n")?
+                    assert false
+                    return
+                }
+            }
+            assert session.authenticated
+            assert imap_has_capability(session.capabilities, "IMAP4rev1")
+            if config.tls != "plain" { assert session.secure }
+
+            let (s1, boxes_r) = imap_list(move session, "", "*")
+            let boxes = match boxes_r { .Ok(v) => v, .Err(_) => [] }
+            assert boxes.len() == 3
+            assert boxes[0].name == "INBOX"
+            assert boxes[1].name == "Sent Items"
+
+            let (s2, info_r) = imap_select(move s1, "INBOX")
+            let info = match info_r { .Ok(v) => v, .Err(_) => SelectInfo {} }
+            assert info.exists == 2
+            assert info.uid_validity == 42
+            assert info.uid_next == 103
+            assert !info.read_only
+
+            let (s3, all_r) = imap_search(move s2, "ALL")
+            let all = match all_r { .Ok(v) => v, .Err(_) => [] }
+            assert all.len() == 2 && all[0] == 1 && all[1] == 2
+
+            let (s4, unseen_r) = imap_uid_search(move s3, "UNSEEN")
+            let unseen = match unseen_r { .Ok(v) => v, .Err(_) => [] }
+            assert unseen.len() == 1 && unseen[0] == 102
+
+            let (s5, head_r) = imap_fetch(move s4, "1", "headers")
+            let heads = match head_r { .Ok(v) => v, .Err(_) => [] }
+            assert heads.len() == 1
+            assert heads[0].uid == 101
+            assert imap_header_value(heads[0].headers, "Subject") == "Halo dari mock"
+
+            let (s6, body_r) = imap_uid_fetch(move s5, "102", "body")
+            let bodies = match body_r { .Ok(v) => v, .Err(_) => [] }
+            assert bodies.len() == 1
+            assert bodies[0].seq == 2
+            assert bodies[0].body.contains("bukan literal")
+
+            let (s7, full_r) = imap_fetch(move s6, "1:2", "full")
+            let full = match full_r { .Ok(v) => v, .Err(_) => [] }
+            assert full.len() == 2
+            assert full[0].raw.contains("Subject: Halo dari mock")
+            assert full[0].raw.contains("isi pesan pertama")
+
+            let (s8, bad_r) = imap_search(move s7, "ALL\r\nLOGOUT")
+            assert bad_r is .Err(_)
+
+            let bye = imap_logout(move s8)
+            assert bye is .Ok(_)
+            std.sys.Stdio.write_out("imap live ok (${config.tls})\n")?
+        }
+    }
+}

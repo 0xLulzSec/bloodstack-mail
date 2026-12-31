@@ -1,8 +1,9 @@
 namespace bloodstack_mail
 
-// Example: build a message, print the MIME, then run the SMTP
-// dialogue against a scripted mock server. Swap run_mock for send()
-// with a real Config to deliver mail.
+// Example: build a message, print the MIME, run the SMTP dialogue
+// against a scripted mock server, then parse a scripted IMAP FETCH
+// response. Swap run_mock for send() with a real Config to deliver
+// mail, and imap_connect_login with an ImapConfig to read it.
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = Message {
@@ -51,5 +52,14 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             }
         }
         .Err(m) => std.sys.Stdio.write_out("mock error: ${m}\n")?,
+    }
+
+    let headers = "From: Ana <ana@example.com>\r\nSubject: Halo dari mock\r\n\r\n"
+    let wire = "* 1 FETCH (UID 101 FLAGS (\\Seen) BODY[HEADER] {${headers.len()}}\r\n${headers})\r\na001 OK done\r\n"
+    let resp = imap_extract(wire, "a001")
+    let fetched = imap_parse_fetch(resp.response.lines, "headers")
+    std.sys.Stdio.write_out("--- IMAP FETCH (scripted) ---\n")?
+    for m in fetched {
+        std.sys.Stdio.write_out("uid ${m.uid} subject: ${imap_header_value(m.headers, "Subject")}\n")?
     }
 }

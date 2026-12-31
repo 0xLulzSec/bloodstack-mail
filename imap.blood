@@ -1,0 +1,935 @@
+namespace bloodstack_mail
+
+// bloodstack-mail: IMAP client in pure Blood.
+// LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH (and UID SEARCH),
+// FETCH headers/body/full message (and UID FETCH), NOOP, LOGOUT.
+// Implicit TLS (port 993 style), STARTTLS upgrade, or plain for
+// local servers. FETCH uses BODY.PEEK so reading mail does not
+// set the \Seen flag. See README for the full API and limits.
+
+pub struct ImapConfig {
+    host: str = "127.0.0.1",
+    port: u64 = 993,
+    username: str = "",
+    password: str = "",
+    // "implicit" (default, TLS from connect), "starttls" (required
+    // upgrade after the greeting), or "plain" (no TLS; local only).
+    tls: str = "implicit",
+    tls_server_name: str = "",
+    tls_root_pem: str = "",
+}
+
+pub struct Mailbox {
+    name: str = "",
+    delimiter: str = "",
+    flags: Vec<str> = [],
+}
+
+pub struct SelectInfo {
+    mailbox: str = "",
+    exists: u64 = 0,
+    recent: u64 = 0,
+    unseen: u64 = 0,
+    uid_validity: u64 = 0,
+    uid_next: u64 = 0,
+    flags: Vec<str> = [],
+    read_only: bool = false,
+}
+
+pub struct ImapMessage {
+    seq: u64 = 0,
+    uid: u64 = 0,
+    flags: Vec<str> = [],
+    size: u64 = 0,
+    headers: str = "",
+    body: str = "",
+    raw: str = "",
+}
+
+pub struct ImapResponse {
+    lines: Vec<str> = [],
+    tagged: str = "",
+    status: str = "",
+    text: str = "",
+}
+
+pub linear struct Imap {
+    conn: Conn,
+    next_tag: u64 = 1,
+    capabilities: Vec<str> = [],
+    greeting: str = "",
+    selected: str = "",
+    username: str = "",
+    secure: bool = false,
+    authenticated: bool = false,
+    alive: bool = true,
+}
+
+// ---------- command builders (pure) ----------
+
+pub fn imap_tag(n: u64) -> str {
+    if n < 10 { return "a00${n}" }
+    if n < 100 { return "a0${n}" }
+    "a${n}"
+}
+
+// Quote a string for IMAP, escaping backslash and double quote.
+// Callers reject CR/LF before quoting; a quoted string cannot
+// carry them.
+pub fn imap_quote(s: str) -> str {
+    let out = "\"".clone()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 || b == 92 { out.push("\\") }
+        out.push(s[i..i + 1])
+        i = i + 1
+    }
+    out.push("\"")
+    out
+}
+
+pub fn imap_capability_cmd(tag: str) -> str { "${tag} CAPABILITY\r\n" }
+pub fn imap_starttls_cmd(tag: str) -> str { "${tag} STARTTLS\r\n" }
+pub fn imap_noop_cmd(tag: str) -> str { "${tag} NOOP\r\n" }
+pub fn imap_logout_cmd(tag: str) -> str { "${tag} LOGOUT\r\n" }
+
+pub fn imap_login_cmd(tag: str, username: str, password: str) -> str {
+    "${tag} LOGIN ${imap_quote(username)} ${imap_quote(password)}\r\n"
+}
+
+pub fn imap_list_cmd(tag: str, reference: str, pattern: str) -> str {
+    "${tag} LIST ${imap_quote(reference)} ${imap_quote(pattern)}\r\n"
+}
+
+pub fn imap_select_cmd(tag: str, mailbox: str) -> str {
+    "${tag} SELECT ${imap_quote(mailbox)}\r\n"
+}
+
+pub fn imap_examine_cmd(tag: str, mailbox: str) -> str {
+    "${tag} EXAMINE ${imap_quote(mailbox)}\r\n"
+}
+
+pub fn imap_search_cmd(tag: str, criteria: str, uid: bool) -> str {
+    if uid { return "${tag} UID SEARCH ${criteria}\r\n" }
+    "${tag} SEARCH ${criteria}\r\n"
+}
+
+// FETCH items for what = "headers" | "body" | "full".
+pub fn imap_fetch_items(what: str) -> Result<str, str> {
+    let w = lower(what)
+    if w == "headers" { return .Ok("(UID FLAGS BODY.PEEK[HEADER])") }
+    if w == "body" { return .Ok("(UID FLAGS BODY.PEEK[TEXT])") }
+    if w == "full" { return .Ok("(UID FLAGS BODY.PEEK[])") }
+    .Err("unknown fetch target: ${what} (use headers, body or full)")
+}
+
+pub fn imap_fetch_cmd(tag: str, seq_set: str, what: str, uid: bool) -> Result<str, str> {
+    let items = imap_fetch_items(what)
+    if items is .Err(m) { return .Err(m.clone()) }
+    let it = match items { .Ok(v) => v, .Err(_) => "".clone() }
+    if uid { return .Ok("${tag} UID FETCH ${seq_set} ${it}\r\n") }
+    .Ok("${tag} FETCH ${seq_set} ${it}\r\n")
+}
+
+// A sequence set: digits, commas, colons and "*", e.g. "1", "1:5",
+// "2,4,9", "1:*". No spaces.
+pub fn imap_valid_seq_set(s: str) -> bool {
+    if s.is_empty() { return false }
+    if s.starts_with(",") || s.ends_with(",") { return false }
+    if s.starts_with(":") || s.ends_with(":") { return false }
+    if s.contains(",,") || s.contains("::") || s.contains(",:") || s.contains(":,") {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || b == 44 || b == 58 || b == 42
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// SEARCH criteria are passed through as written (for example
+// "ALL", "UNSEEN", "FROM \"ana@example.com\""); the one hard
+// rule enforced here is no CR/LF, so a criterion cannot smuggle
+// in a second command.
+pub fn imap_valid_criteria(s: str) -> bool {
+    !s.trim().is_empty() && !has_crlf(s)
+}
+
+// ---------- response extraction (pure) ----------
+
+// If a line segment ends with a literal marker " {n}" or " {n+}",
+// return n. The space before "{" keeps a quoted name that happens
+// to end in "{12}" from being read as a literal.
+fn imap_literal_len(segment: str) -> Option<u64> {
+    if !segment.ends_with("}") { return .None }
+    let brace: u64 = 0
+    let found = false
+    let i: u64 = 0
+    loop {
+        if i >= segment.len() { break }
+        if segment.byte(i) == 123 { brace = i; found = true }
+        i = i + 1
+    }
+    if !found || brace == 0 { return .None }
+    if segment.byte(brace - 1) != 32 { return .None }
+    let inner = segment[brace + 1..segment.len() - 1].clone()
+    let digits = if inner.ends_with("+") { inner[0..inner.len() - 1].clone() } else { inner }
+    if digits.is_empty() { return .None }
+    let j: u64 = 0
+    loop {
+        if j >= digits.len() { break }
+        let b = digits.byte(j)
+        if b < 48 || b > 57 { return .None }
+        j = j + 1
+    }
+    try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+}
+
+pub struct ImapExtract {
+    complete: bool = false,
+    response: ImapResponse = ImapResponse {},
+    rest: str = "",
+}
+
+fn imap_status_text(line: str, tag: str) -> (str, str) {
+    // "a001 OK text" -> ("OK", "text"); "+ text" -> ("+", "text")
+    let rest = if tag.is_empty() { line.clone() } else if line.len() > tag.len() {
+        line[tag.len() + 1..line.len()].clone()
+    } else { "".clone() }
+    let sp = find_opt(rest, " ", 0)
+    if sp is .Some(at) {
+        return (upper(rest[0..at].trim()), rest[at + 1..rest.len()].clone())
+    }
+    (upper(rest.trim()), "".clone())
+}
+
+// Pull one complete response out of a buffer. With a tag, collect
+// untagged lines until the tagged completion line; literal blocks
+// ({n} followed by n bytes) are skipped by length, so message
+// text that contains CRLF or a line resembling a tagged reply
+// cannot end the response early. With an empty tag, pull a single
+// line (the greeting). complete=false means: read more bytes.
+pub fn imap_extract(buf: str, tag: str) -> ImapExtract {
+    let lines = Vec.new<str>()
+    let pos: u64 = 0
+    loop {
+        let line_start = pos
+        let seg_start = pos
+        loop {
+            let crlf = find_opt(buf, "\r\n", pos)
+            if crlf is .None { return ImapExtract {} }
+            let c = crlf ?? 0
+            let is_untagged = buf.len() - line_start >= 2 && buf[line_start..line_start + 2] == "* "
+            if is_untagged {
+                let segment = buf[seg_start..c].clone()
+                let lit = imap_literal_len(segment)
+                if lit is .Some(n) {
+                    if buf.len() < c + 2 + n { return ImapExtract {} }
+                    pos = c + 2 + n
+                    seg_start = pos
+                    continue
+                }
+            }
+            lines.push(buf[line_start..c].clone())
+            pos = c + 2
+            break
+        }
+        let last = lines[lines.len() - 1].clone()
+        if tag.is_empty() {
+            let (status, text) = imap_status_text(last, "*")
+            return ImapExtract {
+                complete: true,
+                response: ImapResponse { lines, tagged: "".clone(), status, text },
+                rest: buf[pos..buf.len()].clone(),
+            }
+        }
+        if last.starts_with("${tag} ") || last == tag {
+            let (status, text) = imap_status_text(last, tag)
+            return ImapExtract {
+                complete: true,
+                response: ImapResponse { lines, tagged: last, status, text },
+                rest: buf[pos..buf.len()].clone(),
+            }
+        }
+        if last.starts_with("+ ") || last == "+" {
+            let text = if last.len() > 2 { last[2..last.len()].clone() } else { "".clone() }
+            return ImapExtract {
+                complete: true,
+                response: ImapResponse { lines, tagged: last, status: "+".clone(), text },
+                rest: buf[pos..buf.len()].clone(),
+            }
+        }
+        if pos >= buf.len() { return ImapExtract {} }
+    }
+}
+
+// ---------- response parsers (pure) ----------
+
+fn starts_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    upper(s[0..prefix.len()].clone()) == upper(prefix)
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { _ => fallback }
+}
+
+// Number following "KEYWORD " in an upper-cased line, 0 if absent.
+fn number_after(upper_line: str, keyword: str) -> u64 {
+    let at = find_opt(upper_line, "${keyword} ", 0)
+    if at is .None { return 0 }
+    let start = (at ?? 0) + keyword.len() + 1
+    let end = start
+    loop {
+        if end >= upper_line.len() { break }
+        let b = upper_line.byte(end)
+        if b < 48 || b > 57 { break }
+        end = end + 1
+    }
+    if end == start { return 0 }
+    parse_u64_or(upper_line[start..end], 0)
+}
+
+// Capability tokens from "* CAPABILITY ..." lines and from a
+// greeting's "[CAPABILITY ...]" code. Tokens are upper-cased.
+pub fn imap_parse_capabilities(lines: Vec<str>) -> Vec<str> {
+    let caps = Vec.new<str>()
+    for line in lines {
+        if starts_ci(line, "* CAPABILITY ") {
+            for tok in upper(line[13..line.len()].clone()).split(" ") {
+                if !tok.trim().is_empty() { caps.push(tok.trim().clone()) }
+            }
+        } else {
+            let up = upper(line)
+            let at = find_opt(up, "[CAPABILITY ", 0)
+            if at is .Some(open) {
+                let start = open + 12
+                let close = find_opt(up, "]", start)
+                if close is .Some(end) {
+                    for tok in up[start..end].clone().split(" ") {
+                        if !tok.trim().is_empty() { caps.push(tok.trim().clone()) }
+                    }
+                }
+            }
+        }
+    }
+    caps
+}
+
+pub fn imap_has_capability(caps: Vec<str>, name: str) -> bool {
+    let want = upper(name)
+    for c in caps {
+        if c == want || c.starts_with("${want}=") { return true }
+    }
+    false
+}
+
+// Read a quoted string starting at pos (which points at the
+// opening quote). Returns the unescaped value and the position
+// just past the closing quote.
+fn read_quoted(s: str, pos: u64) -> (str, u64) {
+    let out = "".clone()
+    let i = pos + 1
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 && i + 1 < s.len() {
+            out.push(s[i + 1..i + 2])
+            i = i + 2
+            continue
+        }
+        if b == 34 { return (out, i + 1) }
+        out.push(s[i..i + 1])
+        i = i + 1
+    }
+    (out, i)
+}
+
+fn skip_spaces(s: str, pos: u64) -> u64 {
+    let i = pos
+    loop {
+        if i >= s.len() || s.byte(i) != 32 { break }
+        i = i + 1
+    }
+    i
+}
+
+fn read_atom(s: str, pos: u64) -> (str, u64) {
+    let i = pos
+    loop {
+        if i >= s.len() || s.byte(i) == 32 { break }
+        i = i + 1
+    }
+    (s[pos..i].clone(), i)
+}
+
+// "* LIST (\HasNoChildren) \"/\" \"INBOX\"" lines. The delimiter
+// may be NIL (returned as ""), the name quoted, a bare atom, or a
+// literal block.
+pub fn imap_parse_list(lines: Vec<str>) -> Vec<Mailbox> {
+    let boxes = Vec.new<Mailbox>()
+    for line in lines {
+        if !starts_ci(line, "* LIST ") { continue }
+        let pos = skip_spaces(line, 7)
+        let flags = Vec.new<str>()
+        if pos < line.len() && line.byte(pos) == 40 {
+            let close = find_opt(line, ")", pos)
+            if close is .Some(end) {
+                for f in line[pos + 1..end].clone().split(" ") {
+                    if !f.trim().is_empty() { flags.push(f.trim().clone()) }
+                }
+                pos = end + 1
+            }
+        }
+        pos = skip_spaces(line, pos)
+        let delimiter = "".clone()
+        if pos < line.len() && line.byte(pos) == 34 {
+            let (value, next) = read_quoted(line, pos)
+            delimiter = value
+            pos = next
+        } else {
+            let (atom, next) = read_atom(line, pos)
+            if upper(atom) != "NIL" { delimiter = atom }
+            pos = next
+        }
+        pos = skip_spaces(line, pos)
+        let name = "".clone()
+        if pos < line.len() && line.byte(pos) == 123 {
+            // literal name: {n}\r\n<n bytes>
+            let crlf = find_opt(line, "\r\n", pos)
+            if crlf is .Some(c) {
+                let n = imap_literal_len(" ${line[pos..c]}") ?? 0
+                let start = c + 2
+                let end = if start + n <= line.len() { start + n } else { line.len() }
+                name = line[start..end].clone()
+            }
+        } else if pos < line.len() && line.byte(pos) == 34 {
+            let (value, _) = read_quoted(line, pos)
+            name = value
+        } else {
+            name = line[pos..line.len()].trim().clone()
+        }
+        boxes.push(Mailbox { name, delimiter, flags })
+    }
+    boxes
+}
+
+// Untagged SELECT/EXAMINE data plus the tagged completion line
+// (for [READ-ONLY] / [READ-WRITE]).
+pub fn imap_parse_select(lines: Vec<str>, tagged: str, mailbox: str) -> SelectInfo {
+    let info = SelectInfo { mailbox: mailbox.clone() }
+    for line in lines {
+        if starts_ci(line, "* FLAGS (") {
+            let close = find_opt(line, ")", 9)
+            if close is .Some(end) {
+                for f in line[9..end].clone().split(" ") {
+                    if !f.trim().is_empty() { info.flags.push(f.trim().clone()) }
+                }
+            }
+            continue
+        }
+        if line.starts_with("* ") {
+            let parts = line[2..line.len()].clone().split(" ")
+            if parts.len() == 2 && upper(parts[1].trim()) == "EXISTS" {
+                info.exists = parse_u64_or(parts[0], 0)
+                continue
+            }
+            if parts.len() == 2 && upper(parts[1].trim()) == "RECENT" {
+                info.recent = parse_u64_or(parts[0], 0)
+                continue
+            }
+        }
+        let up = upper(line)
+        if up.contains("UIDVALIDITY ") { info.uid_validity = number_after(up, "UIDVALIDITY") }
+        if up.contains("UIDNEXT ") { info.uid_next = number_after(up, "UIDNEXT") }
+        if up.contains("[UNSEEN ") { info.unseen = number_after(up, "[UNSEEN") }
+    }
+    if upper(tagged).contains("[READ-ONLY]") { info.read_only = true }
+    info
+}
+
+// "* SEARCH 2 5 9" -> [2, 5, 9]; "* SEARCH" -> [].
+pub fn imap_parse_search(lines: Vec<str>) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    for line in lines {
+        if starts_ci(line, "* SEARCH") {
+            let rest = if line.len() > 8 { line[8..line.len()].clone() } else { "".clone() }
+            for tok in rest.split(" ") {
+                let t = tok.trim()
+                if !t.is_empty() {
+                    let n = parse_u64_or(t, 0)
+                    if n > 0 { found.push(n) }
+                }
+            }
+        }
+    }
+    found
+}
+
+// Literal blocks in a FETCH line, in order. Scanning jumps over
+// each block by length, so braces inside message text are never
+// mistaken for a marker.
+fn imap_literals(line: str) -> Vec<str> {
+    let blocks = Vec.new<str>()
+    let pos: u64 = 0
+    loop {
+        let brace = find_opt(line, "{", pos)
+        if brace is .None { break }
+        let b = brace ?? 0
+        let crlf = find_opt(line, "\r\n", b)
+        if crlf is .None { break }
+        let c = crlf ?? 0
+        let marker = " ${line[b..c]}"
+        let lit = imap_literal_len(marker)
+        if lit is .Some(n) {
+            let start = c + 2
+            let end = if start + n <= line.len() { start + n } else { line.len() }
+            blocks.push(line[start..end].clone())
+            pos = end
+        } else {
+            pos = b + 1
+        }
+    }
+    blocks
+}
+
+// "* 3 FETCH (UID 103 FLAGS (\Seen) BODY[HEADER] {n}\r\n...)"
+// lines. what says which field the literal belongs to:
+// "headers", "body" or "full". Metadata (UID, FLAGS, size) is
+// read only from the part before the first literal, so message
+// text cannot fake it.
+pub fn imap_parse_fetch(lines: Vec<str>, what: str) -> Vec<ImapMessage> {
+    let msgs = Vec.new<ImapMessage>()
+    for line in lines {
+        let line = line.clone()
+        if !line.starts_with("* ") { continue }
+        let up = upper(line)
+        if !up.contains(" FETCH (") { continue }
+        let msg = ImapMessage {}
+        let parts = line[2..line.len()].clone().split(" ")
+        if !parts.is_empty() { msg.seq = parse_u64_or(parts[0], 0) }
+        let brace = find_opt(line, "{", 0)
+        let meta_end = match brace { .Some(b) => b, .None => line.len() }
+        let meta = upper(line[0..meta_end].clone())
+        if meta.contains("UID ") { msg.uid = number_after(meta, "UID") }
+        if meta.contains("RFC822.SIZE ") { msg.size = number_after(meta, "RFC822.SIZE") }
+        let flags_at = find_opt(meta, "FLAGS (", 0)
+        if flags_at is .Some(open) {
+            let close = find_opt(line, ")", open + 7)
+            if close is .Some(end) {
+                for f in line[open + 7..end].clone().split(" ") {
+                    if !f.trim().is_empty() { msg.flags.push(f.trim().clone()) }
+                }
+            }
+        }
+        let blocks = imap_literals(line)
+        if !blocks.is_empty() {
+            let w = lower(what)
+            if w == "headers" { msg.headers = blocks[0].clone() }
+            else if w == "body" { msg.body = blocks[0].clone() }
+            else { msg.raw = blocks[0].clone() }
+        }
+        msgs.push(msg)
+    }
+    msgs
+}
+
+// One header's value from a FETCH headers block: continuation
+// lines are unfolded, the name match ignores case, and the
+// first occurrence wins. The value is returned as sent;
+// RFC 2047 encoded-words are not decoded.
+pub fn imap_header_value(headers: str, name: str) -> str {
+    let want = lower(name)
+    let current_name = "".clone()
+    let current_value = "".clone()
+    for raw_line in to_crlf(headers).split("\r\n") {
+        if raw_line.starts_with(" ") || raw_line.starts_with("\t") {
+            if !current_name.is_empty() {
+                current_value.push(" ${raw_line.trim()}")
+            }
+            continue
+        }
+        if current_name == want { return current_value.trim().clone() }
+        let colon = find_opt(raw_line, ":", 0)
+        if colon is .Some(at) {
+            current_name = lower(raw_line[0..at].trim())
+            current_value = raw_line[at + 1..raw_line.len()].trim().clone()
+        } else {
+            current_name = "".clone()
+            current_value = "".clone()
+        }
+    }
+    if current_name == want { return current_value.trim().clone() }
+    "".clone()
+}
+
+// ---------- session transport ----------
+
+fn imap_as_config(config: ImapConfig) -> Config {
+    Config {
+        host: config.host.clone(),
+        port: config.port,
+        tls_server_name: config.tls_server_name.clone(),
+        tls_root_pem: config.tls_root_pem.clone(),
+    }
+}
+
+fn imap_read_response(move conn: Conn, tag: str) -> (Conn, Result<ImapResponse, str>)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let cur = move conn
+    loop {
+        let ex = imap_extract(cur.buffer, tag)
+        if ex.complete {
+            cur.buffer = ex.rest.clone()
+            return (cur, .Ok(ex.response))
+        }
+        if cur.buffer.len() > 67108864 {
+            return (cur, .Err("imap response exceeds 64 MiB limit"))
+        }
+        let (next, ok) = conn_read_more(move cur)
+        cur = next
+        if !ok { return (cur, .Err("connection closed while reading imap response")) }
+    }
+}
+
+// Send one tagged command (verb and arguments, no tag, no CRLF)
+// and wait for its completion. A NO/BAD completion, or an
+// unexpected continuation, becomes an error naming the verb and
+// the server's status text; the command itself is never echoed,
+// so a LOGIN password cannot leak into an error message.
+fn imap_exec(move session: Imap, command: str) -> (Imap, Result<ImapResponse, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive } = move session
+    if !alive {
+        let back = Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive }
+        return (back, .Err("imap session is closed"))
+    }
+    let tag = imap_tag(next_tag)
+    next_tag = next_tag + 1
+    let verb_parts = command.split(" ")
+    let verb = if verb_parts.is_empty() { "command".clone() } else { upper(verb_parts[0]) }
+    let (c1, wrote) = conn_write(move conn, "${tag} ${command}\r\n")
+    if !wrote {
+        let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }
+        return (back, .Err("write failed during imap ${verb}"))
+    }
+    let (c2, resp) = imap_read_response(move c1, tag)
+    if resp is .Err(m) {
+        let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }
+        return (back, .Err(m.clone()))
+    }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive }
+    if r.status == "OK" { return (back, .Ok(r)) }
+    if r.status == "+" {
+        return (back, .Err("imap ${verb} got an unexpected continuation request"))
+    }
+    (back, .Err("imap ${verb} failed: ${r.status} ${r.text}"))
+}
+
+// Refresh the capability list from the server.
+pub fn imap_capability(move session: Imap) -> (Imap, Result<Vec<str>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let (s1, resp) = imap_exec(move session, "CAPABILITY")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    let caps = imap_parse_capabilities(r.lines)
+    s1.capabilities = caps.clone()
+    (s1, .Ok(caps))
+}
+
+// Connect and read the greeting. With tls="starttls" the upgrade
+// is required: if the server does not advertise STARTTLS, or the
+// handshake fails, the connection is dropped and no credential
+// has been sent. Capabilities are fetched before and (after an
+// upgrade) again, since servers change them across STARTTLS.
+pub fn imap_connect(config: ImapConfig) -> Result<Imap, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+{
+    let tls_mode = lower(config.tls)
+    if tls_mode != "plain" && tls_mode != "starttls" && tls_mode != "implicit" {
+        return .Err("unknown tls mode: ${config.tls} (use plain, starttls or implicit)")
+    }
+    if config.host.is_empty() || has_crlf(config.host) || config.host.contains(" ") {
+        return .Err("invalid imap host: ${config.host}")
+    }
+    if config.port == 0 || config.port > 65535 {
+        return .Err("invalid imap port: ${config.port}")
+    }
+    let addrs = resolve_addrs(config.host, config.port)
+    if addrs.is_empty() { return .Err("cannot resolve ${config.host}") }
+    let fd = match dial(addrs, 0) {
+        .Some(f) => f,
+        .None => return .Err("cannot connect to ${config.host}:${config.port}"),
+    }
+    let transport: Transport = if tls_mode == "implicit" {
+        match upgrade_tls(imap_as_config(config), move fd) {
+            .Ok(t) => t,
+            .Err(m) => return .Err("implicit TLS failed for ${config.host}: ${m}"),
+        }
+    } else { .Plain(fd) }
+    let conn = Conn { transport, buffer: "".clone() }
+    let (c1, greeting_r) = imap_read_response(move conn, "")
+    if greeting_r is .Err(m) { conn_close(move c1); return .Err(m.clone()) }
+    let greeting = match greeting_r { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    let first = if greeting.lines.is_empty() { "".clone() } else { greeting.lines[0].clone() }
+    if starts_ci(first, "* BYE") {
+        conn_close(move c1)
+        return .Err("imap server refused the connection: ${first}")
+    }
+    if !starts_ci(first, "* OK") && !starts_ci(first, "* PREAUTH") {
+        conn_close(move c1)
+        return .Err("unexpected imap greeting: ${first}")
+    }
+    let session = Imap {
+        conn: c1,
+        next_tag: 1,
+        capabilities: imap_parse_capabilities(greeting.lines),
+        greeting: first,
+        selected: "".clone(),
+        username: "".clone(),
+        secure: tls_mode == "implicit",
+        authenticated: starts_ci(first, "* PREAUTH"),
+        alive: true,
+    }
+    let (s1, caps_r) = imap_capability(move session)
+    session = s1
+    if caps_r is .Err(m) {
+        imap_close(move session)
+        return .Err(m.clone())
+    }
+    if tls_mode == "starttls" {
+        if !imap_has_capability(session.capabilities, "STARTTLS") {
+            imap_close(move session)
+            return .Err("server does not offer STARTTLS and tls=starttls requires it")
+        }
+        let (s2, st_r) = imap_exec(move session, "STARTTLS")
+        session = s2
+        if st_r is .Err(m) {
+            imap_close(move session)
+            return .Err(m.clone())
+        }
+        let Imap { conn, next_tag, greeting: greet, .. } = move session
+        if !conn.buffer.is_empty() {
+            conn_close(move conn)
+            return .Err("imap server sent extra data before STARTTLS")
+        }
+        let Conn { transport: plain_t, .. } = move conn
+        let plain_fd = match move plain_t {
+            .Plain(f) => f,
+            .Tls(stream) => { stream.close(); return .Err("already on TLS before STARTTLS") },
+        }
+        let new_t = match upgrade_tls(imap_as_config(config), move plain_fd) {
+            .Ok(t) => t,
+            .Err(m) => return .Err("STARTTLS failed for ${config.host}: ${m}"),
+        }
+        let upgraded = Imap {
+            conn: Conn { transport: new_t, buffer: "".clone() },
+            next_tag,
+            capabilities: [],
+            greeting: greet,
+            selected: "".clone(),
+            username: "".clone(),
+            secure: true,
+            authenticated: false,
+            alive: true,
+        }
+        let (s3, caps2_r) = imap_capability(move upgraded)
+        if caps2_r is .Err(m) {
+            imap_close(move s3)
+            return .Err(m.clone())
+        }
+        return .Ok(s3)
+    }
+    .Ok(session)
+}
+
+// LOGIN with a username and password. Refused when the server
+// advertises LOGINDISABLED on a connection that is not encrypted.
+pub fn imap_login(move session: Imap, username: str, password: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if username.is_empty() || has_crlf(username) || has_crlf(password) {
+        return (session, .Err("invalid imap username or password"))
+    }
+    if session.authenticated {
+        return (session, .Ok("already authenticated"))
+    }
+    if !session.secure && imap_has_capability(session.capabilities, "LOGINDISABLED") {
+        return (session, .Err("server disables LOGIN on an unencrypted connection"))
+    }
+    let (s1, resp) = imap_exec(move session, "LOGIN ${imap_quote(username)} ${imap_quote(password)}")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    s1.authenticated = true
+    s1.username = username.clone()
+    let caps = imap_parse_capabilities(r.lines)
+    if !caps.is_empty() { s1.capabilities = caps }
+    (s1, .Ok(r.text.clone()))
+}
+
+// Connect, then LOGIN with the credentials from the config.
+pub fn imap_connect_login(config: ImapConfig) -> Result<Imap, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+{
+    let session = match imap_connect(config) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (s1, login_r) = imap_login(move session, config.username, config.password)
+    if login_r is .Err(m) {
+        imap_close(move s1)
+        return .Err(m.clone())
+    }
+    .Ok(s1)
+}
+
+// LIST mailboxes matching a pattern, e.g. imap_list(s, "", "*")
+// or imap_list(s, "", "INBOX/%") with a "/" delimiter server.
+pub fn imap_list(move session: Imap, reference: str, pattern: str) -> (Imap, Result<Vec<Mailbox>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if has_crlf(reference) || has_crlf(pattern) {
+        return (session, .Err("list reference or pattern contains a newline"))
+    }
+    let (s1, resp) = imap_exec(move session, "LIST ${imap_quote(reference)} ${imap_quote(pattern)}")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(imap_parse_list(r.lines)))
+}
+
+fn imap_select_impl(move session: Imap, mailbox: str, verb: str) -> (Imap, Result<SelectInfo, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if mailbox.is_empty() || has_crlf(mailbox) {
+        return (session, .Err("invalid mailbox name"))
+    }
+    let (s1, resp) = imap_exec(move session, "${verb} ${imap_quote(mailbox)}")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    let info = imap_parse_select(r.lines, r.tagged, mailbox)
+    s1.selected = mailbox.clone()
+    (s1, .Ok(info))
+}
+
+// SELECT a mailbox for reading and writing.
+pub fn imap_select(move session: Imap, mailbox: str) -> (Imap, Result<SelectInfo, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_select_impl(move session, mailbox, "SELECT")
+}
+
+// EXAMINE a mailbox read-only.
+pub fn imap_examine(move session: Imap, mailbox: str) -> (Imap, Result<SelectInfo, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_select_impl(move session, mailbox, "EXAMINE")
+}
+
+fn imap_search_impl(move session: Imap, criteria: str, uid: bool) -> (Imap, Result<Vec<u64>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !imap_valid_criteria(criteria) {
+        return (session, .Err("invalid search criteria"))
+    }
+    let command = if uid { "UID SEARCH ${criteria.trim()}" } else { "SEARCH ${criteria.trim()}" }
+    let (s1, resp) = imap_exec(move session, command)
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(imap_parse_search(r.lines)))
+}
+
+// SEARCH the selected mailbox; returns sequence numbers.
+// Criteria examples: "ALL", "UNSEEN", "FROM \"ana@example.com\"",
+// "SINCE 1-Jan-2026 SUBJECT \"halo\"".
+pub fn imap_search(move session: Imap, criteria: str) -> (Imap, Result<Vec<u64>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_search_impl(move session, criteria, false)
+}
+
+// UID SEARCH the selected mailbox; returns UIDs.
+pub fn imap_uid_search(move session: Imap, criteria: str) -> (Imap, Result<Vec<u64>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_search_impl(move session, criteria, true)
+}
+
+fn imap_fetch_impl(move session: Imap, seq_set: str, what: str, uid: bool) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !imap_valid_seq_set(seq_set) {
+        return (session, .Err("invalid sequence set: ${seq_set}"))
+    }
+    let items_r = imap_fetch_items(what)
+    if items_r is .Err(m) { return (session, .Err(m.clone())) }
+    let items = match items_r { .Ok(v) => v, .Err(_) => "".clone() }
+    let command = if uid {
+        "UID FETCH ${seq_set} ${items}"
+    } else {
+        "FETCH ${seq_set} ${items}"
+    }
+    let (s1, resp) = imap_exec(move session, command)
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(imap_parse_fetch(r.lines, what)))
+}
+
+// FETCH by sequence number. what is "headers" (header block in
+// ImapMessage.headers), "body" (text part in .body) or "full"
+// (whole RFC 5322 message in .raw). UID and FLAGS are always
+// requested. BODY.PEEK is used, so flags do not change.
+pub fn imap_fetch(move session: Imap, seq_set: str, what: str) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_fetch_impl(move session, seq_set, what, false)
+}
+
+// FETCH by UID; same targets as imap_fetch.
+pub fn imap_uid_fetch(move session: Imap, uid_set: str, what: str) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_fetch_impl(move session, uid_set, what, true)
+}
+
+pub fn imap_noop(move session: Imap) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let (s1, resp) = imap_exec(move session, "NOOP")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(r.text.clone()))
+}
+
+// LOGOUT and close the connection. Consumes the session.
+pub fn imap_logout(move session: Imap) -> Result<str, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !session.alive {
+        imap_close(move session)
+        return .Ok("already closed")
+    }
+    let (s1, resp) = imap_exec(move session, "LOGOUT")
+    imap_close(move s1)
+    match resp {
+        .Ok(r) => .Ok(r.text.clone()),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// Close the connection without LOGOUT. Consumes the session.
+pub fn imap_close(move session: Imap)
+    needs { std.os.Libc, std.sys.Net, tls.Tls }
+{
+    let Imap { conn, .. } = move session
+    conn_close(move conn)
+}
