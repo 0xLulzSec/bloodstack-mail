@@ -1,9 +1,11 @@
 namespace bloodstack_mail
 
-// Example: build a message, print the MIME, run the SMTP dialogue
-// against a scripted mock server, then parse a scripted IMAP FETCH
-// response. Swap run_mock for send() with a real Config to deliver
-// mail, and imap_connect_login with an ImapConfig to read it.
+// Example: build a message, print the MIME, DKIM-sign it, run a
+// two-message SMTP dialogue with XOAUTH2 against a scripted mock
+// server, then parse a scripted IMAP FETCH response. Swap
+// run_mock_many for smtp_connect/smtp_send (or send_many) with a
+// real Config to deliver mail, and imap_connect_login with an
+// ImapConfig to read it.
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let msg = Message {
@@ -24,23 +26,33 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         host: "smtp.example.com",
         port: 587,
         username: "ana@example.com",
-        password: "secret",
+        oauth_token: "contoh-token",
         helo: "example.com",
         tls: "starttls",
         auth: "auto",
+        dkim_domain: "example.com",
+        dkim_selector: "ed1",
+        dkim_private_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
     }
     let replies: Vec<str> = [
         "220 smtp.example.com ready\r\n",
-        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH LOGIN PLAIN\r\n",
+        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH PLAIN XOAUTH2\r\n",
         "220 2.0.0 Ready to start TLS\r\n",
-        "250-smtp.example.com\r\n250 AUTH LOGIN PLAIN\r\n",
+        "250-smtp.example.com\r\n250 AUTH PLAIN XOAUTH2\r\n",
         "235 2.7.0 Authentication successful\r\n",
         "250 2.1.0 Ok\r\n",
         "250 2.1.5 Ok\r\n",
         "354 End data with <CR><LF>.<CR><LF>\r\n",
         "250 2.0.0 Ok: queued\r\n",
+        "250 2.0.0 Ok\r\n",
+        "250 2.1.0 Ok\r\n",
+        "250 2.1.5 Ok\r\n",
+        "354 End data with <CR><LF>.<CR><LF>\r\n",
+        "250 2.0.0 Ok: queued\r\n",
     ]
-    match run_mock(config, msg, replies) {
+    let second = msg.clone()
+    second.subject = "Pesan kedua, koneksi yang sama".clone()
+    match run_mock_many(config, [msg, second], replies) {
         .Ok(sent) => {
             std.sys.Stdio.write_out("--- SMTP dialogue (mock) ---\n")?
             for line in sent {

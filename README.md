@@ -1,15 +1,21 @@
 # bloodstack-mail
 
-An SMTP and IMAP client with a MIME builder in **pure Blood Lang**.
-Send text and HTML mail with attachments over STARTTLS or implicit
-TLS, with AUTH PLAIN or LOGIN; read mail back with IMAP LOGIN, LIST,
-SELECT, SEARCH and FETCH over implicit TLS or STARTTLS. No
-dependencies beyond Blood's own TLS packages.
+An SMTP and IMAP client with a MIME builder and DKIM signing in
+**pure Blood Lang**. Send text and HTML mail with attachments and
+inline images over STARTTLS or implicit TLS, many messages per
+connection, authenticated with AUTH PLAIN, LOGIN, CRAM-MD5, or
+OAuth2 (XOAUTH2 / OAUTHBEARER), and DKIM-signed with rsa-sha256
+or ed25519-sha256. Read and manage mail back with IMAP: LOGIN or
+AUTHENTICATE, LIST, SELECT/EXAMINE, SEARCH, FETCH (headers, body,
+full, envelope, body structure), APPEND, STORE, COPY, MOVE,
+EXPUNGE, mailbox create/delete/rename, STATUS, and IDLE, over
+implicit TLS or STARTTLS. No dependencies beyond Blood's own TLS
+packages.
 
 ## Install
 
 ```bash
-blood pkg add github:0xLulzSec/bloodstack-mail@v0.1.0 --name bloodstack_mail
+blood pkg add github:0xLulzSec/bloodstack-mail@v0.2.0 --name bloodstack_mail
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
@@ -75,7 +81,11 @@ returns the server's final `250` text.
 | `username` / `password` | empty | empty username skips AUTH |
 | `helo` | `localhost` | name sent with EHLO/HELO |
 | `tls` | `starttls` | `starttls` (required upgrade), `implicit` (TLS from connect, port 465 style), or `plain` (local relays only) |
-| `auth` | `auto` | `auto` picks PLAIN when offered, else LOGIN; or force `plain`, `login`, `none` |
+| `auth` | `auto` | `auto` picks XOAUTH2/OAUTHBEARER when `oauth_token` is set and offered, else PLAIN, LOGIN, then CRAM-MD5; or force `plain`, `login`, `cram-md5`, `xoauth2`, `oauthbearer`, `none` |
+| `oauth_token` | empty | OAuth2 access token for XOAUTH2/OAUTHBEARER; obtaining/refreshing it is the caller's job, `username` is the mailbox address |
+| `dkim_domain` / `dkim_selector` / `dkim_private_key` | empty | set all three to DKIM-sign every message (see DKIM below) |
+| `dkim_algorithm` | from key | `rsa-sha256` or `ed25519-sha256` |
+| `dkim_canonicalization` | `relaxed/relaxed` | or `simple/simple`, or a mix |
 | `tls_server_name` | host | SNI and certificate name override |
 | `tls_root_pem` | system roots | path to a PEM trust anchor file |
 
@@ -91,6 +101,8 @@ that was supposed to be encrypted but is not.
 
 - Text plus HTML becomes `multipart/alternative`; attachments wrap the
   body in `multipart/mixed` with base64 parts wrapped at 76 columns.
+  `inline_image("logo1", "image/png", data)` makes an inline part with
+  `Content-ID: <logo1>` for `cid:logo1` references in the HTML.
 - Non-ASCII bodies are base64 with `charset=utf-8`; non-ASCII subjects
   and display names use RFC 2047 encoded-words.
 - Bcc addresses receive the mail through the envelope and never appear
@@ -103,6 +115,68 @@ Build the wire format without sending:
 ```blood
 let mime = bloodstack_mail.build_mime(msg)   // Result<str, str>
 ```
+
+## Many messages, one connection
+
+`send` opens a fresh connection per message. For batches, open a
+session once — one EHLO, one TLS handshake, one AUTH — and thread
+the linear session value through `smtp_send`; RSET separates
+transactions, and a rejected message leaves the session usable for
+the next one:
+
+```blood
+let session = match bloodstack_mail.smtp_connect(config) {
+    .Ok(v) => v,
+    .Err(m) => return std.sys.Stdio.write_out("connect: ${m}\n"),
+}
+let (s1, r1) = bloodstack_mail.smtp_send(move session, first)
+let (s2, r2) = bloodstack_mail.smtp_send(move s1, second)
+let bye = bloodstack_mail.smtp_quit(move s2)
+```
+
+Or hand the whole batch over: `send_many(config, msgs)` returns one
+`Result` per message, in order, over a single connection.
+`smtp_noop`, `smtp_rset`, and `smtp_close` (close without QUIT)
+round out the session operations; `session.capabilities`,
+`session.secure`, and `session.alive` are readable between sends.
+There is no pipelining: commands still run one at a time.
+
+## DKIM signing
+
+Set `dkim_domain`, `dkim_selector`, and `dkim_private_key` in the
+SMTP config and every message is signed before DATA. The key is an
+RSA private key in PEM form (PKCS#1 or PKCS#8, 1024–4096 bit) for
+`rsa-sha256`, or a base64 32-byte Ed25519 seed (or PKCS#8 PEM) for
+`ed25519-sha256` (RFC 8463). Canonicalization defaults to
+`relaxed/relaxed`; the signed header set defaults to From, To, Cc,
+Reply-To, Subject, Date, Message-ID, MIME-Version and Content-Type
+(those present), with From oversigned so a second From header added
+in transit breaks the signature.
+
+The same machinery is available standalone:
+
+```blood
+let dkim = bloodstack_mail.DkimConfig {
+    domain: "example.com",
+    selector: "mail1",
+    private_key: pem_text,          // or base64 Ed25519 seed
+    timestamp: 1700000000,          // 0 omits t=
+}
+let signed = bloodstack_mail.dkim_sign(mime, dkim)        // Result<str, str>
+let record = bloodstack_mail.dkim_dns_record(dkim)        // "v=DKIM1; k=rsa; p=..."
+let ok = bloodstack_mail.dkim_verify(signed_text, public_key_p)
+```
+
+Publish `record` as the TXT value at
+`<selector>._domainkey.<domain>`. `dkim_verify` checks the first
+DKIM-Signature against a `p=` public key (base64 SPKI for RSA,
+base64 raw key for Ed25519); DNS lookup and DMARC alignment are
+the caller's job. The RSA private operation is a pure-Blood
+Montgomery modexp — correct, but not constant-time, so do not
+sign with a key whose use an attacker can time precisely. For
+receiver compatibility, dual-signing (one RSA selector, one
+Ed25519 selector) is the usual deployment; call `dkim_sign` twice
+or send with one algorithm configured.
 
 ## Reading mail (IMAP)
 
@@ -140,12 +214,20 @@ and `imap_fetch` / `imap_uid_fetch` yield `Vec<ImapMessage>`
 (`seq`, `uid`, `flags`, plus the fetched text).
 
 FETCH targets are `"headers"` (header block in `.headers`), `"body"`
-(text part in `.body`), and `"full"` (whole RFC 5322 message in
-`.raw`), over a sequence set such as `"1"`, `"1:5"`, or `"2,4,9"`.
-FETCH always asks for UID and FLAGS and uses `BODY.PEEK`, so reading
-mail does not set the `\Seen` flag. Pull one header out of a header
-block with `imap_header_value(headers, "Subject")`; continuation
-lines are unfolded and the name match ignores case.
+(text part in `.body`), `"full"` (whole RFC 5322 message in `.raw`),
+`"envelope"` (parsed `Envelope` in `.envelope`: date, subject,
+from/sender/reply-to/to/cc/bcc, in-reply-to, message-id, with
+RFC 2047 encoded-words decoded), and `"structure"` (raw
+BODYSTRUCTURE in `.structure`, flattened leaf parts in `.parts`:
+type, subtype, encoding, size, filename, disposition), over a
+sequence set such as `"1"`, `"1:5"`, or `"2,4,9"`. FETCH always asks
+for UID, FLAGS and RFC822.SIZE (`.size`) and uses `BODY.PEEK`, so
+reading mail does not set the `\Seen` flag. Pull one header out of a
+header block with `imap_header_value(headers, "Subject")`, or
+`imap_header_value_decoded` for the RFC 2047-decoded value;
+continuation lines are unfolded and the name match ignores case.
+`decode_header` is also available standalone (UTF-8 and ISO-8859-1
+encoded-words, B and Q).
 
 SEARCH criteria are passed through as written, for example `"ALL"`,
 `"UNSEEN"`, `"FROM \"ana@example.com\""`, or
@@ -166,6 +248,38 @@ steps separately; `imap_capability`, `imap_noop`, and `imap_close`
 fields `capabilities`, `greeting`, `selected`, `secure`, and
 `authenticated` are readable between operations.
 
+Authentication: `ImapConfig.auth` is `"login"` by default, or
+`"xoauth2"` / `"oauthbearer"` (with `oauth_token`), `"cram-md5"`,
+or `"auto"` (XOAUTH2/OAUTHBEARER when a token is set and the server
+advertises `AUTH=XOAUTH2` / `AUTH=OAUTHBEARER`, else LOGIN). The
+steps are also available separately as
+`imap_authenticate_xoauth2`, `imap_authenticate_oauthbearer`, and
+`imap_authenticate_cram_md5`. As with SMTP, obtaining and refreshing
+the OAuth2 token is the caller's job.
+
+Managing mail, on the same session:
+
+```blood
+let (s1, _) = bloodstack_mail.imap_append(move s0, "INBOX", ["\\Seen"], "", mime_text)
+let (s2, updated) = bloodstack_mail.imap_store(move s1, "3", "+FLAGS", ["\\Flagged"], false)
+let (s3, _) = bloodstack_mail.imap_uid_copy(move s2, "103", "Archive")
+let (s4, _) = bloodstack_mail.imap_uid_move(move s3, "104", "Archive")
+let (s5, _) = bloodstack_mail.imap_expunge(move s4)          // or imap_uid_expunge
+let (s6, status) = bloodstack_mail.imap_status(move s5, "INBOX")
+let (s7, updates) = bloodstack_mail.imap_idle(move s6, 60)   // untagged lines, then DONE
+```
+
+`imap_store` / `imap_uid_store` take `"+FLAGS"`, `"-FLAGS"` or
+`"FLAGS"` and a `silent` flag, returning the updated flag sets
+unless silent. `imap_move` / `imap_uid_move` (RFC 6851) are refused
+locally when the server did not advertise MOVE. Mailbox management:
+`imap_create`, `imap_delete`, `imap_rename`, `imap_subscribe`,
+`imap_unsubscribe`, and `imap_close_mailbox` (CLOSE, staying logged
+in). Mailbox names are Unicode in the API and modified UTF-7
+(RFC 3501) on the wire — `"Entwürfe"` is sent as `Entw&APw-rfe` and
+LIST results are decoded back; `imap_mutf7_encode` /
+`imap_mutf7_decode` are exposed for custom transports.
+
 ## Addresses
 
 ```blood
@@ -182,58 +296,83 @@ literals are not accepted.
 
 The dialogue is also available as pure functions, handy for tests and
 custom transports: `parse_reply`, `capabilities`, `has_capability`,
-`auth_mechanisms`, `choose_auth`, the `*_cmd` builders, `dot_stuff`,
-`base64_wrapped`, `encode_header`, `format_date`, and `run_mock`, which
-runs the full EHLO → STARTTLS → AUTH → MAIL → RCPT → DATA → QUIT
-sequence against scripted server replies and returns every line sent.
-The IMAP side has the same shape: `imap_quote`, the `imap_*_cmd`
-builders, `imap_extract` (literal-aware response framing),
-`imap_parse_capabilities`, `imap_parse_list`, `imap_parse_select`,
-`imap_parse_search`, `imap_parse_fetch`, and `imap_header_value`.
+`auth_mechanisms`, `choose_auth` / `choose_auth_token`, the `*_cmd`
+builders, `dot_stuff`, `base64_wrapped`, `base64_decode`,
+`encode_header` / `decode_header`, `format_date`, `xoauth2_response`,
+`oauthbearer_response`, `cram_md5_response`, `md5_bytes`,
+`hmac_md5`, `rsa_sign_sha256` / `rsa_verify_sha256`, and `run_mock` /
+`run_mock_many`, which run the full EHLO → STARTTLS → AUTH →
+(MAIL → RCPT → DATA → RSET)* → QUIT sequence against scripted server
+replies and return every line sent. The IMAP side has the same
+shape: `imap_quote`, the `imap_*_cmd` builders, `imap_extract`
+(literal-aware response framing), `imap_parse_capabilities`,
+`imap_parse_list`, `imap_parse_select`, `imap_parse_search`,
+`imap_parse_fetch`, `imap_parse_envelope`, `imap_parse_structure`,
+`imap_parse_status`, `imap_header_value`, and the modified UTF-7
+pair.
 
 ## Limits
 
-- One message per SMTP connection; no connection pooling or
-  pipelining. IMAP operations on a session run one at a time.
-- SMTP AUTH PLAIN and LOGIN only, and IMAP LOGIN only; no
-  OAuth2/XOAUTH2 or CRAM-MD5.
-- IMAP covers LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and
-  UID SEARCH, FETCH and UID FETCH (headers, body, full), NOOP, and
-  LOGOUT. There is no IDLE, APPEND, STORE, COPY, MOVE, or EXPUNGE,
-  and no BODYSTRUCTURE or ENVELOPE parsing; headers come back as
-  text, with RFC 2047 encoded-words left undecoded.
-- Mailbox names are sent as quoted UTF-8, not modified UTF-7, so a
-  server that only accepts the encoded form for non-ASCII names
-  will reject those names.
+- No SMTP pipelining and no connection pooling across sessions;
+  one session sends sequentially (RSET between messages), and
+  IMAP operations on a session run one at a time.
+- OAuth2 tokens are used, not obtained: no authorization flow,
+  token refresh, or provider discovery. XOAUTH2 and OAUTHBEARER
+  only, no other SASL mechanisms (no SCRAM, DIGEST-MD5, or
+  EXTERNAL).
+- DKIM covers rsa-sha256 and ed25519-sha256 with simple/relaxed
+  canonicalization; no rsa-sha1 (deprecated by RFC 8301), no `l=`
+  body-length tag, no `z=` copied headers, and verification checks
+  one signature against a caller-supplied key — no DNS lookup or
+  DMARC evaluation. The RSA private operation is not constant-time.
+  No S/MIME or PGP.
+- IMAP covers LOGIN, AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5),
+  CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and UID SEARCH, FETCH
+  and UID FETCH (headers, body, full, envelope, structure),
+  APPEND, STORE and UID STORE, COPY/MOVE and UID COPY/MOVE,
+  EXPUNGE and UID EXPUNGE, CREATE/DELETE/RENAME,
+  SUBSCRIBE/UNSUBSCRIBE, STATUS, CLOSE, IDLE, NOOP, and LOGOUT.
+  There is no CONDSTORE/QRESYNC, SORT/THREAD, quota, ACL, or
+  partial FETCH (`BODY[]<offset.count>`); `imap_idle` waits for a
+  caller-chosen number of seconds and returns the untagged updates
+  it collected, so long-lived watching is a loop of IDLE calls.
 - Message text is handled as UTF-8 strings, and one IMAP response
   is capped at 64 MiB; binary or very large messages are out of
   scope for FETCH.
-- No DKIM signing, S/MIME, or inline images (`Content-ID`) yet.
 - TLS certificate verification uses system roots or `tls_root_pem`;
   there is no option to skip verification.
 - Plain mode exists for local relays; use STARTTLS or implicit TLS
-  anywhere else.
+  anywhere else. Credentials and OAuth2 tokens are never sent on a
+  connection that was supposed to be encrypted but is not.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 29 tests; the live tests are env-gated, see tests.blood
-blood run     # example: MIME output plus a mock SMTP dialogue
+blood test    # 46 tests; the live tests are env-gated, see tests.blood
+blood run     # example: MIME output plus mock SMTP/IMAP dialogues
 ```
 
-The IMAP live test runs against the local mock server in
-`examples/mock_imap.py` (plain, implicit TLS, and STARTTLS modes):
+The live tests run against the local mock servers in `examples/`
+(plain, implicit TLS, and STARTTLS modes; AUTH PLAIN/LOGIN/
+CRAM-MD5/XOAUTH2/OAUTHBEARER on both):
 
 ```bash
 python3 examples/mock_imap.py --port 10143 --mode plain &
 IMAP_TEST_HOST=127.0.0.1 IMAP_TEST_PORT=10143 IMAP_TEST_TLS=plain \
     blood test -k "imap live"
+
+python3 examples/mock_smtp.py --port 10025 --mode plain --out /tmp/smtp.json &
+MAIL_TEST_HOST=127.0.0.1 MAIL_TEST_PORT=10025 MAIL_TEST_MANY=1 \
+MAIL_TEST_USER=ana@example.com MAIL_TEST_TOKEN=test-token \
+    blood test -k "live send many"
+# /tmp/smtp.json then records the auth mechanism, every command,
+# and each DATA payload from the single connection.
 ```
 
-TLS modes take `--cert`/`--key` on the mock and `IMAP_TEST_ROOT`
-(the CA PEM) plus `IMAP_TEST_NAME` on the test. The mock is a test
-fixture, not part of the package.
+TLS modes take `--cert`/`--key` on the mocks and `IMAP_TEST_ROOT` /
+`MAIL_TEST_ROOT` (the CA PEM) plus `*_TEST_NAME` on the tests. The
+mocks are test fixtures, not part of the package.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
 language.

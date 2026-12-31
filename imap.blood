@@ -1,11 +1,14 @@
 namespace bloodstack_mail
 
 // bloodstack-mail: IMAP client in pure Blood.
-// LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH (and UID SEARCH),
-// FETCH headers/body/full message (and UID FETCH), NOOP, LOGOUT.
-// Implicit TLS (port 993 style), STARTTLS upgrade, or plain for
-// local servers. FETCH uses BODY.PEEK so reading mail does not
-// set the \Seen flag. See README for the full API and limits.
+// LOGIN and AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5),
+// CAPABILITY, LIST, SELECT/EXAMINE, SEARCH (and UID SEARCH),
+// FETCH headers/body/full/envelope/structure (and UID FETCH),
+// APPEND, STORE, COPY, MOVE, EXPUNGE, mailbox management, STATUS,
+// IDLE, NOOP, LOGOUT. Implicit TLS (port 993 style), STARTTLS
+// upgrade, or plain for local servers. FETCH uses BODY.PEEK so
+// reading mail does not set the \Seen flag; mailbox names are
+// modified UTF-7 on the wire. See README for the full API.
 
 pub struct ImapConfig {
     host: str = "127.0.0.1",
@@ -17,6 +20,10 @@ pub struct ImapConfig {
     tls: str = "implicit",
     tls_server_name: str = "",
     tls_root_pem: str = "",
+    // "login" (default), "xoauth2", "oauthbearer", "cram-md5",
+    // or "auto" (XOAUTH2 when a token is set and offered).
+    auth: str = "login",
+    oauth_token: str = "",
 }
 
 pub struct Mailbox {
@@ -36,6 +43,37 @@ pub struct SelectInfo {
     read_only: bool = false,
 }
 
+pub struct Envelope {
+    date: str = "",
+    subject: str = "",
+    from: str = "",
+    sender: str = "",
+    reply_to: str = "",
+    to: str = "",
+    cc: str = "",
+    bcc: str = "",
+    in_reply_to: str = "",
+    message_id: str = "",
+}
+
+pub struct BodyPart {
+    part_type: str = "",
+    subtype: str = "",
+    encoding: str = "",
+    size: u64 = 0,
+    filename: str = "",
+    disposition: str = "",
+}
+
+pub struct StatusInfo {
+    mailbox: str = "",
+    messages: u64 = 0,
+    recent: u64 = 0,
+    uid_next: u64 = 0,
+    uid_validity: u64 = 0,
+    unseen: u64 = 0,
+}
+
 pub struct ImapMessage {
     seq: u64 = 0,
     uid: u64 = 0,
@@ -44,6 +82,9 @@ pub struct ImapMessage {
     headers: str = "",
     body: str = "",
     raw: str = "",
+    envelope: Envelope = Envelope {},
+    structure: str = "",
+    parts: Vec<BodyPart> = [],
 }
 
 pub struct ImapResponse {
@@ -119,10 +160,12 @@ pub fn imap_search_cmd(tag: str, criteria: str, uid: bool) -> str {
 // FETCH items for what = "headers" | "body" | "full".
 pub fn imap_fetch_items(what: str) -> Result<str, str> {
     let w = lower(what)
-    if w == "headers" { return .Ok("(UID FLAGS BODY.PEEK[HEADER])") }
-    if w == "body" { return .Ok("(UID FLAGS BODY.PEEK[TEXT])") }
-    if w == "full" { return .Ok("(UID FLAGS BODY.PEEK[])") }
-    .Err("unknown fetch target: ${what} (use headers, body or full)")
+    if w == "headers" { return .Ok("(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])") }
+    if w == "body" { return .Ok("(UID FLAGS RFC822.SIZE BODY.PEEK[TEXT])") }
+    if w == "full" { return .Ok("(UID FLAGS RFC822.SIZE BODY.PEEK[])") }
+    if w == "envelope" { return .Ok("(UID FLAGS RFC822.SIZE ENVELOPE)") }
+    if w == "structure" { return .Ok("(UID FLAGS RFC822.SIZE BODYSTRUCTURE)") }
+    .Err("unknown fetch target: ${what} (use headers, body, full, envelope or structure)")
 }
 
 pub fn imap_fetch_cmd(tag: str, seq_set: str, what: str, uid: bool) -> Result<str, str> {
@@ -415,7 +458,7 @@ pub fn imap_parse_list(lines: Vec<str>) -> Vec<Mailbox> {
         } else {
             name = line[pos..line.len()].trim().clone()
         }
-        boxes.push(Mailbox { name, delimiter, flags })
+        boxes.push(Mailbox { name: imap_mutf7_decode(name), delimiter, flags })
     }
     boxes
 }
@@ -528,8 +571,15 @@ pub fn imap_parse_fetch(lines: Vec<str>, what: str) -> Vec<ImapMessage> {
                 }
             }
         }
+        let w2 = lower(what)
+        if w2 == "envelope" {
+            msg.envelope = imap_parse_envelope(line)
+        } else if w2 == "structure" {
+            msg.structure = imap_extract_structure(line)
+            msg.parts = imap_parse_structure(msg.structure)
+        }
         let blocks = imap_literals(line)
-        if !blocks.is_empty() {
+        if !blocks.is_empty() && w2 != "envelope" && w2 != "structure" {
             let w = lower(what)
             if w == "headers" { msg.headers = blocks[0].clone() }
             else if w == "body" { msg.body = blocks[0].clone() }
@@ -607,9 +657,24 @@ fn imap_read_response(move conn: Conn, tag: str) -> (Conn, Result<ImapResponse, 
 fn imap_exec(move session: Imap, command: str) -> (Imap, Result<ImapResponse, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive } = move session
+    imap_exchange(move session, command, "none", "", "", "")
+}
+
+// Like imap_exec, but answers a continuation request ("+") with
+// payload (APPEND literal, or the empty line that ends an
+// XOAUTH2/OAUTHBEARER error challenge).
+fn imap_exec_payload(move session: Imap, command: str, payload: str) -> (Imap, Result<ImapResponse, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_exchange(move session, command, "payload", "", "", payload)
+}
+
+fn imap_exchange(move session: Imap, command: str, mode: str, username: str, password: str, payload: str) -> (Imap, Result<ImapResponse, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive } = move session
     if !alive {
-        let back = Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive }
+        let back = Imap { conn, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive }
         return (back, .Err("imap session is closed"))
     }
     let tag = imap_tag(next_tag)
@@ -618,21 +683,57 @@ fn imap_exec(move session: Imap, command: str) -> (Imap, Result<ImapResponse, st
     let verb = if verb_parts.is_empty() { "command".clone() } else { upper(verb_parts[0]) }
     let (c1, wrote) = conn_write(move conn, "${tag} ${command}\r\n")
     if !wrote {
-        let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }
+        let back = Imap { conn: c1, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
         return (back, .Err("write failed during imap ${verb}"))
     }
     let (c2, resp) = imap_read_response(move c1, tag)
     if resp is .Err(m) {
-        let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }
+        let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
         return (back, .Err(m.clone()))
     }
     let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
-    let back = Imap { conn: c2, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive }
-    if r.status == "OK" { return (back, .Ok(r)) }
+    let conn_now = c2
+    let final = r.clone()
     if r.status == "+" {
+        if mode == "none" {
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive }
+            return (back, .Err("imap ${verb} got an unexpected continuation request"))
+        }
+        let answer = payload.clone()
+        if mode == "cram" {
+            match cram_md5_response(username, password, r.text) {
+                .Ok(v) => { answer = v },
+                .Err(m) => {
+                    let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive }
+                    return (back, .Err(m.clone()))
+                }
+            }
+        }
+        let (c3, wrote2) = conn_write(move conn_now, "${answer}\r\n")
+        conn_now = c3
+        if !wrote2 {
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
+            return (back, .Err("write failed during imap ${verb} continuation"))
+        }
+        let (c4, resp2) = imap_read_response(move conn_now, tag)
+        conn_now = c4
+        if resp2 is .Err(m) {
+            let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false }
+            return (back, .Err(m.clone()))
+        }
+        final = match resp2 { .Ok(v) => v, .Err(_) => ImapResponse {} }
+        // Keep untagged lines from both halves.
+        let merged = Vec.new<str>()
+        for line in r.lines { merged.push(line.clone()) }
+        for line in final.lines.clone() { merged.push(line.clone()) }
+        final.lines = merged
+    }
+    let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive }
+    if final.status == "OK" { return (back, .Ok(final.clone())) }
+    if final.status == "+" {
         return (back, .Err("imap ${verb} got an unexpected continuation request"))
     }
-    (back, .Err("imap ${verb} failed: ${r.status} ${r.text}"))
+    (back, .Err("imap ${verb} failed: ${final.status} ${final.text}"))
 }
 
 // Refresh the capability list from the server.
@@ -785,7 +886,24 @@ pub fn imap_connect_login(config: ImapConfig) -> Result<Imap, str>
         .Ok(v) => v,
         .Err(m) => return .Err(m.clone()),
     }
-    let (s1, login_r) = imap_login(move session, config.username, config.password)
+    let auth_mode = lower(config.auth)
+    let (s1, login_r) = if auth_mode == "xoauth2" {
+        imap_authenticate_xoauth2(move session, config.username, config.oauth_token)
+    } else if auth_mode == "oauthbearer" {
+        imap_authenticate_oauthbearer(move session, config.username, config.oauth_token)
+    } else if auth_mode == "cram-md5" {
+        imap_authenticate_cram_md5(move session, config.username, config.password)
+    } else if auth_mode == "auto" && !config.oauth_token.is_empty()
+        && imap_has_capability(session.capabilities, "AUTH=XOAUTH2") {
+        imap_authenticate_xoauth2(move session, config.username, config.oauth_token)
+    } else if auth_mode == "auto" && !config.oauth_token.is_empty()
+        && imap_has_capability(session.capabilities, "AUTH=OAUTHBEARER") {
+        imap_authenticate_oauthbearer(move session, config.username, config.oauth_token)
+    } else if auth_mode == "login" || auth_mode == "auto" || auth_mode.is_empty() {
+        imap_login(move session, config.username, config.password)
+    } else {
+        (session, Result<str, str>.Err("unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)"))
+    }
     if login_r is .Err(m) {
         imap_close(move s1)
         return .Err(m.clone())
@@ -801,7 +919,7 @@ pub fn imap_list(move session: Imap, reference: str, pattern: str) -> (Imap, Res
     if has_crlf(reference) || has_crlf(pattern) {
         return (session, .Err("list reference or pattern contains a newline"))
     }
-    let (s1, resp) = imap_exec(move session, "LIST ${imap_quote(reference)} ${imap_quote(pattern)}")
+    let (s1, resp) = imap_exec(move session, "LIST ${imap_quote(imap_mutf7_encode(reference))} ${imap_quote(imap_mutf7_encode(pattern))}")
     if resp is .Err(m) { return (s1, .Err(m.clone())) }
     let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
     (s1, .Ok(imap_parse_list(r.lines)))
@@ -813,7 +931,7 @@ fn imap_select_impl(move session: Imap, mailbox: str, verb: str) -> (Imap, Resul
     if mailbox.is_empty() || has_crlf(mailbox) {
         return (session, .Err("invalid mailbox name"))
     }
-    let (s1, resp) = imap_exec(move session, "${verb} ${imap_quote(mailbox)}")
+    let (s1, resp) = imap_exec(move session, "${verb} ${imap_quote(imap_mutf7_encode(mailbox))}")
     if resp is .Err(m) { return (s1, .Err(m.clone())) }
     let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
     let info = imap_parse_select(r.lines, r.tagged, mailbox)
@@ -932,4 +1050,732 @@ pub fn imap_close(move session: Imap)
 {
     let Imap { conn, .. } = move session
     conn_close(move conn)
+}
+
+// ---------- modified UTF-7 mailbox names (RFC 3501 5.1.3) ----------
+
+fn utf8_decode_at(s: str, pos: u64) -> (u64, u64) {
+    let b0 = s.byte(pos).to_u64()
+    if b0 < 128 { return (b0, 1) }
+    if b0 >= 240 && pos + 3 < s.len() {
+        let cp = ((b0 & 7) << 18)
+            | ((s.byte(pos + 1).to_u64() & 63) << 12)
+            | ((s.byte(pos + 2).to_u64() & 63) << 6)
+            | (s.byte(pos + 3).to_u64() & 63)
+        return (cp, 4)
+    }
+    if b0 >= 224 && pos + 2 < s.len() {
+        let cp = ((b0 & 15) << 12)
+            | ((s.byte(pos + 1).to_u64() & 63) << 6)
+            | (s.byte(pos + 2).to_u64() & 63)
+        return (cp, 3)
+    }
+    if b0 >= 192 && pos + 1 < s.len() {
+        let cp = ((b0 & 31) << 6) | (s.byte(pos + 1).to_u64() & 63)
+        return (cp, 2)
+    }
+    (b0, 1)
+}
+
+fn utf8_encode_cp(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + (cp >> 6)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + (cp >> 12)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else {
+        buf.push_byte((240 + (cp >> 18)).to_u8())
+        buf.push_byte((128 + ((cp >> 12) & 63)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    }
+}
+
+// Encode a Unicode mailbox name as modified UTF-7 for the wire.
+// Printable ASCII passes through, "&" becomes "&-", and runs of
+// other characters become "&<modified base64 of UTF-16BE>-".
+pub fn imap_mutf7_encode(name: str) -> str {
+    let out = "".clone()
+    let run = Vec.new<u8>()
+    let pos: u64 = 0
+    loop {
+        let flush = pos >= name.len()
+        let cp: u64 = 0
+        let width: u64 = 1
+        if !flush {
+            let (decoded, w) = utf8_decode_at(name, pos)
+            cp = decoded
+            width = w
+        }
+        let direct = !flush && cp >= 32 && cp <= 126 && cp != 38
+        if direct || flush {
+            if !run.is_empty() {
+                let encoded = base64(run).replace("/", ",").replace("=", "")
+                out.push("&${encoded}-")
+                run = Vec.new<u8>()
+            }
+            if flush { break }
+            out.push(name[pos..pos + width])
+        } else if cp == 38 {
+            if !run.is_empty() {
+                let encoded = base64(run).replace("/", ",").replace("=", "")
+                out.push("&${encoded}-")
+                run = Vec.new<u8>()
+            }
+            out.push("&-")
+        } else if cp < 65536 {
+            run.push((cp >> 8).to_u8())
+            run.push((cp & 255).to_u8())
+        } else {
+            let v = cp - 65536
+            let hi = 55296 + (v >> 10)
+            let lo = 56320 + (v & 1023)
+            run.push((hi >> 8).to_u8())
+            run.push((hi & 255).to_u8())
+            run.push((lo >> 8).to_u8())
+            run.push((lo & 255).to_u8())
+        }
+        pos = pos + width
+    }
+    out
+}
+
+// Decode a modified UTF-7 mailbox name from the wire. Malformed
+// shifted sequences are left as written.
+pub fn imap_mutf7_decode(name: str) -> str {
+    let out = "".clone()
+    let pos: u64 = 0
+    loop {
+        if pos >= name.len() { break }
+        if name.byte(pos) != 38 {
+            out.push(name[pos..pos + 1])
+            pos = pos + 1
+            continue
+        }
+        let dash = find_opt(name, "-", pos + 1)
+        if dash is .None {
+            out.push(name[pos..name.len()])
+            break
+        }
+        let end = dash ?? 0
+        if end == pos + 1 {
+            out.push("&")
+            pos = end + 1
+            continue
+        }
+        let encoded = name[pos + 1..end].clone().replace(",", "/")
+        let decoded_r = base64_decode(encoded)
+        if decoded_r is .Err(_) {
+            out.push(name[pos..end + 1])
+            pos = end + 1
+            continue
+        }
+        let bytes = match decoded_r { .Ok(v) => v, .Err(_) => [] }
+        let buf = std.bytes.Bytes.new()
+        let i: u64 = 0
+        loop {
+            if i + 1 >= bytes.len() { break }
+            let unit = bytes[i].to_u64() * 256 + bytes[i + 1].to_u64()
+            i = i + 2
+            if unit >= 55296 && unit <= 56319 && i + 1 < bytes.len() {
+                let lo = bytes[i].to_u64() * 256 + bytes[i + 1].to_u64()
+                if lo >= 56320 && lo <= 57343 {
+                    i = i + 2
+                    utf8_encode_cp(mut buf, 65536 + ((unit - 55296) << 10) + (lo - 56320))
+                    continue
+                }
+            }
+            utf8_encode_cp(mut buf, unit)
+        }
+        out.push(buf.to_str() ?? "")
+        pos = end + 1
+    }
+    out
+}
+
+// ---------- ENVELOPE / BODYSTRUCTURE parsing ----------
+
+pub enum Sexpr {
+    Atom(str),
+    Text(str),
+    List(Vec<Sexpr>),
+    Nil,
+}
+
+fn sexpr_parse(s: str, pos: u64) -> (Sexpr, u64) {
+    let at = skip_spaces(s, pos)
+    if at >= s.len() { return (.Nil, at) }
+    let b = s.byte(at)
+    if b == 40 {
+        let items = Vec.new<Sexpr>()
+        let cur = at + 1
+        loop {
+            cur = skip_spaces(s, cur)
+            if cur >= s.len() { break }
+            if s.byte(cur) == 41 { cur = cur + 1; break }
+            let (item, next) = sexpr_parse(s, cur)
+            items.push(item)
+            cur = next
+        }
+        return (.List(items), cur)
+    }
+    if b == 34 {
+        let (value, next) = read_quoted(s, at)
+        return (.Text(value), next)
+    }
+    if b == 123 {
+        let crlf = find_opt(s, "\r\n", at)
+        if crlf is .Some(c) {
+            let n = imap_literal_len(" ${s[at..c]}") ?? 0
+            let start = c + 2
+            let end = if start + n <= s.len() { start + n } else { s.len() }
+            return (.Text(s[start..end].clone()), end)
+        }
+        return (.Nil, at + 1)
+    }
+    let end = at
+    loop {
+        if end >= s.len() { break }
+        let c = s.byte(end)
+        if c == 32 || c == 40 || c == 41 { break }
+        end = end + 1
+    }
+    let atom = s[at..end].clone()
+    if upper(atom) == "NIL" { return (.Nil, end) }
+    (.Atom(atom), end)
+}
+
+fn sexpr_text(value: Sexpr) -> str {
+    match value {
+        .Text(v) => v.clone(),
+        .Atom(v) => v.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn sexpr_list(value: Sexpr) -> Vec<Sexpr> {
+    match value {
+        .List(v) => v.clone(),
+        _ => [],
+    }
+}
+
+fn envelope_addresses(value: Sexpr) -> str {
+    let parts = Vec.new<str>()
+    for entry in sexpr_list(value) {
+        let fields = sexpr_list(entry)
+        if fields.len() < 4 { continue }
+        let name = decode_header(sexpr_text(fields[0].clone()))
+        let mailbox = sexpr_text(fields[2].clone())
+        let host = sexpr_text(fields[3].clone())
+        if mailbox.is_empty() && host.is_empty() { continue }
+        let email = if host.is_empty() { mailbox } else { "${mailbox}@${host}" }
+        if name.is_empty() {
+            parts.push(email)
+        } else {
+            parts.push("${name} <${email}>")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+// Parse the ENVELOPE of a FETCH response line. Subject and
+// display names have RFC 2047 encoded-words decoded.
+pub fn imap_parse_envelope(line: str) -> Envelope {
+    let up = upper(line)
+    let at = find_opt(up, "ENVELOPE ", 0)
+    if at is .None { return Envelope {} }
+    let start = (at ?? 0) + 9
+    let (value, _) = sexpr_parse(line, start)
+    let fields = sexpr_list(value)
+    let env = Envelope {}
+    if fields.len() > 0 { env.date = sexpr_text(fields[0].clone()) }
+    if fields.len() > 1 { env.subject = decode_header(sexpr_text(fields[1].clone())) }
+    if fields.len() > 2 { env.from = envelope_addresses(fields[2].clone()) }
+    if fields.len() > 3 { env.sender = envelope_addresses(fields[3].clone()) }
+    if fields.len() > 4 { env.reply_to = envelope_addresses(fields[4].clone()) }
+    if fields.len() > 5 { env.to = envelope_addresses(fields[5].clone()) }
+    if fields.len() > 6 { env.cc = envelope_addresses(fields[6].clone()) }
+    if fields.len() > 7 { env.bcc = envelope_addresses(fields[7].clone()) }
+    if fields.len() > 8 { env.in_reply_to = sexpr_text(fields[8].clone()) }
+    if fields.len() > 9 { env.message_id = sexpr_text(fields[9].clone()) }
+    env
+}
+
+fn imap_extract_structure(line: str) -> str {
+    let up = upper(line)
+    let at = find_opt(up, "BODYSTRUCTURE ", 0)
+    if at is .None { return "".clone() }
+    let start = skip_spaces(line, (at ?? 0) + 14)
+    let (_, end) = sexpr_parse(line, start)
+    line[start..end].clone()
+}
+
+fn structure_params(value: Sexpr, key: str) -> str {
+    let items = sexpr_list(value)
+    let i: u64 = 0
+    loop {
+        if i + 1 >= items.len() { break }
+        if lower(sexpr_text(items[i].clone())) == lower(key) {
+            return sexpr_text(items[i + 1].clone())
+        }
+        i = i + 2
+    }
+    "".clone()
+}
+
+fn collect_parts(value: Sexpr, mut parts: Vec<BodyPart>) {
+    let fields = sexpr_list(value)
+    if fields.is_empty() { return }
+    match fields[0].clone() {
+        .List(_) => {
+            // Multipart: child parts, then subtype and extensions.
+            for child in fields {
+                match child.clone() {
+                    .List(_) => collect_parts(child, mut parts),
+                    _ => break,
+                }
+            }
+        }
+        _ => {
+            let part = BodyPart {}
+            part.part_type = lower(sexpr_text(fields[0].clone()))
+            if fields.len() > 1 { part.subtype = lower(sexpr_text(fields[1].clone())) }
+            if fields.len() > 2 { part.filename = structure_params(fields[2].clone(), "name") }
+            if fields.len() > 5 { part.encoding = lower(sexpr_text(fields[5].clone())) }
+            if fields.len() > 6 { part.size = parse_u64_or(sexpr_text(fields[6].clone()), 0) }
+            // Disposition lives at index 8 for most types (9 for
+            // message/rfc822, which has an envelope and a nested
+            // body first); scan the tail for it either way.
+            let i: u64 = 7
+            loop {
+                if i >= fields.len() { break }
+                let disp = sexpr_list(fields[i].clone())
+                if disp.len() >= 1 {
+                    let name = lower(sexpr_text(disp[0].clone()))
+                    if name == "attachment" || name == "inline" {
+                        part.disposition = name
+                        if disp.len() > 1 {
+                            let fname = structure_params(disp[1].clone(), "filename")
+                            if !fname.is_empty() { part.filename = fname }
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            parts.push(part)
+        }
+    }
+}
+
+// Flatten a BODYSTRUCTURE value into its leaf parts, in order.
+pub fn imap_parse_structure(structure: str) -> Vec<BodyPart> {
+    let parts = Vec.new<BodyPart>()
+    if structure.trim().is_empty() { return parts }
+    let (value, _) = sexpr_parse(structure, 0)
+    collect_parts(value, mut parts)
+    parts
+}
+
+// One header's value with RFC 2047 encoded-words decoded.
+pub fn imap_header_value_decoded(headers: str, name: str) -> str {
+    decode_header(imap_header_value(headers, name))
+}
+
+// ---------- STATUS parsing ----------
+
+pub fn imap_parse_status(lines: Vec<str>, mailbox: str) -> StatusInfo {
+    let info = StatusInfo { mailbox: mailbox.clone() }
+    for line in lines {
+        if !starts_ci(line, "* STATUS ") { continue }
+        let up = upper(line)
+        if up.contains("MESSAGES ") { info.messages = number_after(up, "MESSAGES") }
+        if up.contains("RECENT ") { info.recent = number_after(up, "RECENT") }
+        if up.contains("UIDNEXT ") { info.uid_next = number_after(up, "UIDNEXT") }
+        if up.contains("UIDVALIDITY ") { info.uid_validity = number_after(up, "UIDVALIDITY") }
+        if up.contains("UNSEEN ") { info.unseen = number_after(up, "UNSEEN") }
+    }
+    info
+}
+
+// ---------- command builders for the extended operations ----------
+
+pub fn imap_store_cmd(tag: str, seq_set: str, mode: str, flags: Vec<str>, silent: bool, uid: bool) -> str {
+    let verb = if uid { "UID STORE" } else { "STORE" }
+    let suffix = if silent { ".SILENT" } else { "" }
+    "${tag} ${verb} ${seq_set} ${upper(mode)}${suffix} (${std.text.join(flags, " ")})\r\n"
+}
+
+pub fn imap_copy_cmd(tag: str, seq_set: str, mailbox: str, uid: bool) -> str {
+    let verb = if uid { "UID COPY" } else { "COPY" }
+    "${tag} ${verb} ${seq_set} ${imap_quote(imap_mutf7_encode(mailbox))}\r\n"
+}
+
+pub fn imap_move_cmd(tag: str, seq_set: str, mailbox: str, uid: bool) -> str {
+    let verb = if uid { "UID MOVE" } else { "MOVE" }
+    "${tag} ${verb} ${seq_set} ${imap_quote(imap_mutf7_encode(mailbox))}\r\n"
+}
+
+pub fn imap_append_cmd(tag: str, mailbox: str, flags: Vec<str>, date: str, size: u64) -> str {
+    let out = "${tag} APPEND ${imap_quote(imap_mutf7_encode(mailbox))}".clone()
+    if !flags.is_empty() { out.push(" (${std.text.join(flags, " ")})") }
+    if !date.is_empty() { out.push(" ${imap_quote(date)}") }
+    out.push(" {${size}}\r\n")
+    out
+}
+
+fn valid_flag(flag: str) -> bool {
+    if flag.is_empty() || has_crlf(flag) { return false }
+    let i: u64 = 0
+    loop {
+        if i >= flag.len() { break }
+        let b = flag.byte(i)
+        if b == 32 || b == 40 || b == 41 || b == 37 || b == 42 || b == 34 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn valid_flags(flags: Vec<str>) -> bool {
+    for f in flags { if !valid_flag(f) { return false } }
+    true
+}
+
+fn imap_simple(move session: Imap, command: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let (s1, resp) = imap_exec(move session, command)
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(r.text.clone()))
+}
+
+fn mailbox_arg(mailbox: str) -> Result<str, str> {
+    if mailbox.is_empty() || has_crlf(mailbox) {
+        return .Err("invalid mailbox name")
+    }
+    .Ok(imap_quote(imap_mutf7_encode(mailbox)))
+}
+
+// ---------- mailbox management ----------
+
+pub fn imap_create(move session: Imap, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    imap_simple(move session, "CREATE ${arg}")
+}
+
+pub fn imap_delete(move session: Imap, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    imap_simple(move session, "DELETE ${arg}")
+}
+
+pub fn imap_rename(move session: Imap, from: str, to: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let a = match mailbox_arg(from) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    let b = match mailbox_arg(to) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    imap_simple(move session, "RENAME ${a} ${b}")
+}
+
+pub fn imap_subscribe(move session: Imap, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    imap_simple(move session, "SUBSCRIBE ${arg}")
+}
+
+pub fn imap_unsubscribe(move session: Imap, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    imap_simple(move session, "UNSUBSCRIBE ${arg}")
+}
+
+// STATUS for a mailbox without selecting it.
+pub fn imap_status(move session: Imap, mailbox: str) -> (Imap, Result<StatusInfo, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    let (s1, resp) = imap_exec(move session, "STATUS ${arg} (MESSAGES RECENT UIDNEXT UIDVALIDITY UNSEEN)")
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(imap_parse_status(r.lines, mailbox)))
+}
+
+// CLOSE the selected mailbox (expunging \Deleted) without logging
+// out. The session stays usable.
+pub fn imap_close_mailbox(move session: Imap) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let (s1, result) = imap_simple(move session, "CLOSE")
+    if result is .Ok(_) { s1.selected = "".clone() }
+    (s1, result)
+}
+
+// ---------- message operations ----------
+
+// APPEND a complete RFC 5322 message to a mailbox. flags may be
+// empty; date is an IMAP internal-date string such as
+// "1-Jan-2026 00:00:00 +0000", or empty to let the server stamp it.
+pub fn imap_append(move session: Imap, mailbox: str, flags: Vec<str>, date: str, message: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    if !valid_flags(flags) { return (session, .Err("invalid flag in APPEND")) }
+    if has_crlf(date) { return (session, .Err("invalid APPEND date")) }
+    let wire = to_crlf(message)
+    let command = "APPEND ${arg}".clone()
+    if !flags.is_empty() { command.push(" (${std.text.join(flags, " ")})") }
+    if !date.is_empty() { command.push(" ${imap_quote(date)}") }
+    command.push(" {${wire.len()}}")
+    let (s1, resp) = imap_exec_payload(move session, command, wire)
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(r.text.clone()))
+}
+
+fn imap_store_impl(move session: Imap, seq_set: str, mode: str, flags: Vec<str>, silent: bool, uid: bool) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !imap_valid_seq_set(seq_set) {
+        return (session, .Err("invalid sequence set: ${seq_set}"))
+    }
+    let m = upper(mode)
+    if m != "+FLAGS" && m != "-FLAGS" && m != "FLAGS" {
+        return (session, .Err("invalid STORE mode: ${mode} (use +FLAGS, -FLAGS or FLAGS)"))
+    }
+    if flags.is_empty() || !valid_flags(flags) {
+        return (session, .Err("invalid flags for STORE"))
+    }
+    let verb = if uid { "UID STORE" } else { "STORE" }
+    let suffix = if silent { ".SILENT" } else { "" }
+    let (s1, resp) = imap_exec(move session, "${verb} ${seq_set} ${m}${suffix} (${std.text.join(flags, " ")})")
+    if resp is .Err(e) { return (s1, .Err(e.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    (s1, .Ok(imap_parse_fetch(r.lines, "headers")))
+}
+
+// STORE flags by sequence number. mode is "+FLAGS", "-FLAGS" or
+// "FLAGS"; unless silent, returns the updated flag sets.
+pub fn imap_store(move session: Imap, seq_set: str, mode: str, flags: Vec<str>, silent: bool) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_store_impl(move session, seq_set, mode, flags, silent, false)
+}
+
+pub fn imap_uid_store(move session: Imap, uid_set: str, mode: str, flags: Vec<str>, silent: bool) -> (Imap, Result<Vec<ImapMessage>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_store_impl(move session, uid_set, mode, flags, silent, true)
+}
+
+fn imap_copy_impl(move session: Imap, seq_set: str, mailbox: str, uid: bool, verb_name: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !imap_valid_seq_set(seq_set) {
+        return (session, .Err("invalid sequence set: ${seq_set}"))
+    }
+    let arg = match mailbox_arg(mailbox) { .Ok(v) => v, .Err(m) => return (session, .Err(m.clone())) }
+    if verb_name == "MOVE" && !session.capabilities.is_empty()
+        && !imap_has_capability(session.capabilities, "MOVE") {
+        return (session, .Err("server does not advertise the MOVE capability"))
+    }
+    let verb = if uid { "UID ${verb_name}" } else { verb_name.clone() }
+    imap_simple(move session, "${verb} ${seq_set} ${arg}")
+}
+
+pub fn imap_copy(move session: Imap, seq_set: str, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_copy_impl(move session, seq_set, mailbox, false, "COPY")
+}
+
+pub fn imap_uid_copy(move session: Imap, uid_set: str, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_copy_impl(move session, uid_set, mailbox, true, "COPY")
+}
+
+// MOVE (RFC 6851); refused locally when the server did not
+// advertise the MOVE capability.
+pub fn imap_move(move session: Imap, seq_set: str, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_copy_impl(move session, seq_set, mailbox, false, "MOVE")
+}
+
+pub fn imap_uid_move(move session: Imap, uid_set: str, mailbox: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_copy_impl(move session, uid_set, mailbox, true, "MOVE")
+}
+
+// EXPUNGE all \Deleted messages in the selected mailbox.
+pub fn imap_expunge(move session: Imap) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_simple(move session, "EXPUNGE")
+}
+
+// UID EXPUNGE (UIDPLUS) only the named UIDs.
+pub fn imap_uid_expunge(move session: Imap, uid_set: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !imap_valid_seq_set(uid_set) {
+        return (session, .Err("invalid sequence set: ${uid_set}"))
+    }
+    imap_simple(move session, "UID EXPUNGE ${uid_set}")
+}
+
+// ---------- AUTHENTICATE (OAuth2 / CRAM-MD5) ----------
+
+fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, secret: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if username.is_empty() || has_crlf(username) || has_crlf(secret) {
+        return (session, .Err("invalid imap username or credential"))
+    }
+    if session.authenticated {
+        return (session, .Ok("already authenticated"))
+    }
+    let cap = "AUTH=${mechanism}"
+    if !session.capabilities.is_empty() && !imap_has_capability(session.capabilities, cap) {
+        return (session, .Err("server does not advertise ${cap}"))
+    }
+    let (s1, resp) = if mechanism == "XOAUTH2" {
+        if secret.is_empty() { return (session, .Err("XOAUTH2 needs an oauth token")) }
+        imap_exec_payload(move session, "AUTHENTICATE XOAUTH2 ${xoauth2_response(username, secret)}", "")
+    } else if mechanism == "OAUTHBEARER" {
+        if secret.is_empty() { return (session, .Err("OAUTHBEARER needs an oauth token")) }
+        imap_exec_payload(move session, "AUTHENTICATE OAUTHBEARER ${oauthbearer_response(username, secret)}", "")
+    } else {
+        imap_exchange(move session, "AUTHENTICATE CRAM-MD5", "cram", username, secret, "")
+    }
+    if resp is .Err(m) { return (s1, .Err(m.clone())) }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    s1.authenticated = true
+    s1.username = username.clone()
+    let caps = imap_parse_capabilities(r.lines)
+    if !caps.is_empty() { s1.capabilities = caps }
+    (s1, .Ok(r.text.clone()))
+}
+
+// AUTHENTICATE XOAUTH2 with an OAuth2 access token.
+pub fn imap_authenticate_xoauth2(move session: Imap, username: str, token: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_authenticate_impl(move session, "XOAUTH2", username, token)
+}
+
+// AUTHENTICATE OAUTHBEARER (RFC 7628) with an OAuth2 token.
+pub fn imap_authenticate_oauthbearer(move session: Imap, username: str, token: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_authenticate_impl(move session, "OAUTHBEARER", username, token)
+}
+
+// AUTHENTICATE CRAM-MD5; the password itself is never sent.
+pub fn imap_authenticate_cram_md5(move session: Imap, username: str, password: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    imap_authenticate_impl(move session, "CRAM-MD5", username, password)
+}
+
+// ---------- IDLE (RFC 2177) ----------
+
+// IDLE for up to timeout_secs, collecting untagged updates
+// ("* 3 EXISTS", "* 2 EXPUNGE", flag FETCHes), then DONE.
+// Returns early only at the deadline; call again to keep waiting.
+// Requires the IDLE capability when the server advertised a
+// capability list.
+pub fn imap_idle(move session: Imap, timeout_secs: u64) -> (Imap, Result<Vec<str>, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    if !session.alive {
+        return (session, .Err("imap session is closed"))
+    }
+    if !session.capabilities.is_empty() && !imap_has_capability(session.capabilities, "IDLE") {
+        return (session, .Err("server does not advertise the IDLE capability"))
+    }
+    let Imap { conn, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive } = move session
+    let tag = imap_tag(next_tag)
+    next_tag = next_tag + 1
+    let (c1, wrote) = conn_write(move conn, "${tag} IDLE\r\n")
+    let rebuild = Imap { conn: c1, next_tag, capabilities: capabilities.clone(), greeting: greeting.clone(), selected: selected.clone(), username: username.clone(), secure, authenticated, alive }
+    if !wrote {
+        let Imap { conn: cx, .. } = move rebuild
+        return (Imap { conn: cx, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("write failed during imap IDLE"))
+    }
+    let Imap { conn: c2, .. } = move rebuild
+    let (c3, resp) = imap_read_response(move c2, tag)
+    if resp is .Err(m) {
+        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err(m.clone()))
+    }
+    let r = match resp { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    if r.status != "+" {
+        return (Imap { conn: c3, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive }, .Err("imap IDLE failed: ${r.status} ${r.text}"))
+    }
+    let updates = Vec.new<str>()
+    for line in r.lines {
+        if line.starts_with("* ") { updates.push(line.clone()) }
+    }
+    let conn_now = conn_set_nonblocking(move c3, true)
+    let polls = timeout_secs * 20
+    let poll: u64 = 0
+    loop {
+        // Drain complete untagged lines already buffered.
+        loop {
+            let buf = conn_now.buffer.clone()
+            let crlf = find_opt(buf, "\r\n", 0)
+            if crlf is .None { break }
+            let c = crlf ?? 0
+            let segment = buf[0..c].clone()
+            let lit = imap_literal_len(segment)
+            if lit is .Some(n) {
+                if buf.len() < c + 2 + n { break }
+                let after = c + 2 + n
+                let tail = find_opt(buf, "\r\n", after)
+                if tail is .None { break }
+                let end = tail ?? 0
+                updates.push(buf[0..end].clone())
+                conn_now.buffer = buf[end + 2..buf.len()].clone()
+                continue
+            }
+            updates.push(segment)
+            conn_now.buffer = buf[c + 2..buf.len()].clone()
+        }
+        if poll >= polls { break }
+        let (next, moved) = conn_try_read_more(move conn_now)
+        conn_now = next
+        if moved == 0 {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        poll = poll + 1
+    }
+    let (c4, wrote2) = conn_write(move conn_now, "DONE\r\n")
+    let c5 = conn_set_nonblocking(move c4, false)
+    if !wrote2 {
+        return (Imap { conn: c5, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err("write failed ending imap IDLE"))
+    }
+    let (c6, resp2) = imap_read_response(move c5, tag)
+    if resp2 is .Err(m) {
+        return (Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: false }, .Err(m.clone()))
+    }
+    let final = match resp2 { .Ok(v) => v, .Err(_) => ImapResponse {} }
+    for line in final.lines {
+        if line.starts_with("* ") { updates.push(line.clone()) }
+    }
+    let back = Imap { conn: c6, next_tag, capabilities, greeting, selected, username, secure, authenticated, alive: true }
+    if final.status == "OK" { return (back, .Ok(updates)) }
+    (back, .Err("imap IDLE failed: ${final.status} ${final.text}"))
 }

@@ -1,7 +1,7 @@
-/// SMTP and IMAP client with MIME builder in pure Blood: STARTTLS, implicit TLS, attachments.
+/// SMTP and IMAP client with MIME builder and DKIM in pure Blood: STARTTLS, implicit TLS, OAuth2, multi-message sessions.
 Package {
     name: "bloodstack_mail"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     entry: "bloodstack_mail.main"
     ffi: Ffi {}

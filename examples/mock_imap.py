@@ -4,71 +4,91 @@
 Stdlib only, one connection, then exit. Modes:
 
     python3 examples/mock_imap.py --port 10143 --mode plain
-    python3 examples/mock_imap.py --port 10993 --mode implicit \
+    python3 examples/mock_imap.py --port 10993 --mode implicit \\
         --cert cert.pem --key key.pem
-    python3 examples/mock_imap.py --port 10143 --mode starttls \
+    python3 examples/mock_imap.py --port 10143 --mode starttls \\
         --cert cert.pem --key key.pem
 
-Login accepts --user/--password (defaults ana@example.com/secret).
-The mailbox holds two messages; SEARCH, FETCH (headers/body/full),
-LIST, SELECT and EXAMINE answer from fixed data. Before TLS the
-capability list carries STARTTLS and LOGINDISABLED (starttls mode)
-so clients can prove they upgrade before sending credentials.
+Login accepts --user/--password (defaults ana@example.com/secret);
+AUTHENTICATE XOAUTH2/OAUTHBEARER accept --token, CRAM-MD5 the
+password. The mailbox starts with two messages and is mutable:
+APPEND, STORE, COPY, MOVE, EXPUNGE, CREATE/DELETE/RENAME,
+STATUS and IDLE all operate on it. SEARCH and FETCH
+(headers/body/full/envelope/structure) answer from the same data.
+Before TLS the capability list carries STARTTLS and LOGINDISABLED
+(starttls mode) so clients can prove they upgrade before sending
+credentials.
 """
 
 import argparse
+import base64
+import hashlib
+import hmac
+import re
 import socket
 import ssl
 import sys
 
-MESSAGES = [
-    {
-        "uid": 101,
-        "flags": r"\Seen",
-        "headers": (
-            "From: Ana <ana@example.com>\r\n"
-            "To: Budi <budi@example.com>\r\n"
-            "Subject: Halo dari mock\r\n"
-            "Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n"
-            "\r\n"
-        ),
-        "body": "Halo Budi,\r\nini isi pesan pertama.\r\n",
-    },
-    {
-        "uid": 102,
-        "flags": "",
-        "headers": (
-            "From: Citra <citra@example.com>\r\n"
-            "To: Budi <budi@example.com>\r\n"
-            "Subject: Pesan kedua\r\n"
-            "X-Long: baris pertama\r\n"
-            "\tlanjutan baris\r\n"
-            "\r\n"
-        ),
-        "body": "Isi kedua.\r\na001 OK bukan penutup\r\n{5}\r\nbukan literal\r\n",
-    },
-]
+CRAM_CHALLENGE = "<98765.4321@mock.example.com>"
 
 
-def seq_set(text, uid_mode):
-    """Expand '1', '1:2', '1,2', '1:*' to message indexes."""
-    out = []
-    for part in text.split(","):
-        if ":" in part:
-            lo, hi = part.split(":", 1)
-            lo = int(lo)
-            hi = 10**9 if hi == "*" else int(hi)
-            for i, msg in enumerate(MESSAGES):
-                key = msg["uid"] if uid_mode else i + 1
-                if lo <= key <= hi:
-                    out.append(i)
-        else:
-            want = int(part)
-            for i, msg in enumerate(MESSAGES):
-                key = msg["uid"] if uid_mode else i + 1
-                if key == want:
-                    out.append(i)
-    return out
+def fresh_messages():
+    return [
+        {
+            "uid": 101,
+            "flags": [r"\Seen"],
+            "headers": (
+                "From: Ana <ana@example.com>\r\n"
+                "To: Budi <budi@example.com>\r\n"
+                "Subject: Halo dari mock\r\n"
+                "Date: Thu, 01 Jan 1970 00:00:00 +0000\r\n"
+                "\r\n"
+            ),
+            "body": "Halo Budi,\r\nini isi pesan pertama.\r\n",
+            "envelope": (
+                '("Thu, 01 Jan 1970 00:00:00 +0000" "Halo dari mock" '
+                '(("Ana" NIL "ana" "example.com")) '
+                '(("Ana" NIL "ana" "example.com")) '
+                '(("Ana" NIL "ana" "example.com")) '
+                '(("Budi" NIL "budi" "example.com")) NIL NIL NIL '
+                '"<t1@example.com>")'
+            ),
+            "structure": (
+                '("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 42 2 '
+                "NIL NIL NIL)"
+            ),
+        },
+        {
+            "uid": 102,
+            "flags": [],
+            "headers": (
+                "From: Citra <citra@example.com>\r\n"
+                "To: Budi <budi@example.com>\r\n"
+                "Subject: Pesan kedua\r\n"
+                "X-Long: baris pertama\r\n"
+                "\tlanjutan baris\r\n"
+                "\r\n"
+            ),
+            "body": "Isi kedua.\r\na001 OK bukan penutup\r\n{5}\r\nbukan literal\r\n",
+            "envelope": (
+                '("Thu, 01 Jan 1970 00:01:00 +0000" '
+                '"=?UTF-8?B?UGVzYW4ga2VkdWE=?=" '
+                '(("Citra" NIL "citra" "example.com")) '
+                '(("Citra" NIL "citra" "example.com")) '
+                '(("Citra" NIL "citra" "example.com")) '
+                '(("Budi" NIL "budi" "example.com")) NIL NIL NIL '
+                '"<t2@example.com>")'
+            ),
+            "structure": (
+                '(("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 60 4 '
+                "NIL NIL NIL)"
+                '("application" "pdf" ("name" "laporan.pdf") NIL NIL '
+                '"base64" 1234 NIL ("attachment" '
+                '("filename" "laporan.pdf")) NIL) "mixed" '
+                '("boundary" "abc") NIL NIL)'
+            ),
+        },
+    ]
 
 
 class Session:
@@ -77,21 +97,36 @@ class Session:
         self.args = args
         self.secure = args.mode == "implicit"
         self.buf = b""
+        self.messages = fresh_messages()
+        self.mailboxes = ["INBOX", "Sent Items", "Archive"]
+        self.next_uid = 103
 
     def send(self, text):
         self.conn.sendall(text.encode())
 
     def readline(self):
         while b"\r\n" not in self.buf:
-            chunk = self.conn.recv(4096)
+            chunk = self.conn.recv(65536)
             if not chunk:
                 return None
             self.buf += chunk
         line, self.buf = self.buf.split(b"\r\n", 1)
         return line.decode("utf-8", "replace")
 
+    def read_exact(self, count):
+        while len(self.buf) < count:
+            chunk = self.conn.recv(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+        data, self.buf = self.buf[:count], self.buf[count:]
+        return data
+
     def capabilities(self):
-        caps = "IMAP4rev1 UIDPLUS"
+        caps = (
+            "IMAP4rev1 UIDPLUS IDLE MOVE "
+            "AUTH=XOAUTH2 AUTH=OAUTHBEARER AUTH=CRAM-MD5"
+        )
         if not self.secure and self.args.mode == "starttls":
             caps += " STARTTLS LOGINDISABLED"
         return caps
@@ -102,6 +137,30 @@ class Session:
         self.conn = ctx.wrap_socket(self.conn, server_side=True)
         self.secure = True
         self.buf = b""
+
+    def seq_set(self, text, uid_mode):
+        out = []
+        for part in text.split(","):
+            if ":" in part:
+                lo, hi = part.split(":", 1)
+                lo = int(lo)
+                hi = 10**9 if hi == "*" else int(hi)
+                for i, msg in enumerate(self.messages):
+                    key = msg["uid"] if uid_mode else i + 1
+                    if lo <= key <= hi:
+                        out.append(i)
+            else:
+                want = int(part)
+                for i, msg in enumerate(self.messages):
+                    key = msg["uid"] if uid_mode else i + 1
+                    if key == want:
+                        out.append(i)
+        return out
+
+    def quoted(self, rest):
+        """All quoted strings in rest, unescaped."""
+        return [m.replace('\\"', '"').replace("\\\\", "\\")
+                for m in re.findall(r'"((?:[^"\\]|\\.)*)"', rest)]
 
     def run(self):
         self.send("* OK [CAPABILITY IMAP4rev1] mock imap ready\r\n")
@@ -137,53 +196,96 @@ class Session:
                     self.send(f"{tag} OK login done\r\n")
                 else:
                     self.send(f"{tag} NO login failed\r\n")
+            elif verb == "AUTHENTICATE":
+                self.handle_authenticate(tag, rest)
             elif verb == "LIST":
-                self.send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n')
-                self.send('* LIST (\\HasNoChildren) "/" "Sent Items"\r\n')
-                self.send('* LIST (\\HasChildren) "/" "Archive"\r\n')
+                for name in self.mailboxes:
+                    self.send(f'* LIST (\\HasNoChildren) "/" "{name}"\r\n')
                 self.send(f"{tag} OK list done\r\n")
             elif verb in ("SELECT", "EXAMINE"):
-                self.send("* 2 EXISTS\r\n")
+                unseen = [i + 1 for i, m in enumerate(self.messages)
+                          if r"\Seen" not in m["flags"]]
+                self.send(f"* {len(self.messages)} EXISTS\r\n")
                 self.send("* 1 RECENT\r\n")
                 self.send("* FLAGS (\\Answered \\Seen \\Deleted)\r\n")
                 self.send("* OK [UIDVALIDITY 42] uids valid\r\n")
-                self.send("* OK [UIDNEXT 103] next uid\r\n")
-                self.send("* OK [UNSEEN 2] first unseen\r\n")
+                self.send(f"* OK [UIDNEXT {self.next_uid}] next uid\r\n")
+                if unseen:
+                    self.send(f"* OK [UNSEEN {unseen[0]}] first unseen\r\n")
                 mode = "[READ-ONLY]" if verb == "EXAMINE" else "[READ-WRITE]"
                 self.send(f"{tag} OK {mode} select done\r\n")
+            elif verb == "STATUS":
+                names = self.quoted(rest)
+                name = names[0] if names else "INBOX"
+                unseen = sum(1 for m in self.messages if r"\Seen" not in m["flags"])
+                self.send(
+                    f'* STATUS "{name}" (MESSAGES {len(self.messages)} '
+                    f"RECENT 1 UIDNEXT {self.next_uid} UIDVALIDITY 42 "
+                    f"UNSEEN {unseen})\r\n"
+                )
+                self.send(f"{tag} OK status done\r\n")
             elif verb == "SEARCH":
                 crit = rest.upper()
                 if "UNSEEN" in crit:
-                    hits = [MESSAGES[1]["uid"] if uid_mode else 2]
+                    hits = [m["uid"] if uid_mode else i + 1
+                            for i, m in enumerate(self.messages)
+                            if r"\Seen" not in m["flags"]]
                 elif "FROM" in crit:
-                    hits = [MESSAGES[0]["uid"] if uid_mode else 1]
+                    hits = [self.messages[0]["uid"] if uid_mode else 1]
                 else:
-                    hits = [
-                        m["uid"] if uid_mode else i + 1
-                        for i, m in enumerate(MESSAGES)
-                    ]
-                self.send("* SEARCH " + " ".join(str(h) for h in hits) + "\r\n")
+                    hits = [m["uid"] if uid_mode else i + 1
+                            for i, m in enumerate(self.messages)]
+                self.send("* SEARCH" + "".join(f" {h}" for h in hits) + "\r\n")
                 self.send(f"{tag} OK search done\r\n")
             elif verb == "FETCH":
+                self.handle_fetch(tag, rest, uid_mode)
+            elif verb == "STORE":
+                self.handle_store(tag, rest, uid_mode)
+            elif verb in ("COPY", "MOVE"):
                 fields = rest.split(" ", 1)
-                indexes = seq_set(fields[0], uid_mode)
-                items = fields[1].upper() if len(fields) > 1 else ""
-                for i in indexes:
-                    msg = MESSAGES[i]
-                    if "BODY.PEEK[HEADER]" in items or "BODY[HEADER]" in items:
-                        payload, name = msg["headers"], "BODY[HEADER]"
-                    elif "BODY.PEEK[TEXT]" in items or "BODY[TEXT]" in items:
-                        payload, name = msg["body"], "BODY[TEXT]"
-                    else:
-                        payload, name = msg["headers"] + msg["body"], "BODY[]"
-                    data = payload.encode()
-                    self.send(
-                        f"* {i + 1} FETCH (UID {msg['uid']} "
-                        f"FLAGS ({msg['flags']}) {name} {{{len(data)}}}\r\n"
-                    )
-                    self.conn.sendall(data)
-                    self.send(")\r\n")
-                self.send(f"{tag} OK fetch done\r\n")
+                indexes = self.seq_set(fields[0], uid_mode)
+                if verb == "MOVE":
+                    for i in sorted(indexes, reverse=True):
+                        del self.messages[i]
+                self.send(f"{tag} OK {verb.lower()} done\r\n")
+            elif verb == "EXPUNGE":
+                if uid_mode:
+                    indexes = set(self.seq_set(rest.strip(), True))
+                    removed = [i for i in sorted(indexes)
+                               if r"\Deleted" in self.messages[i]["flags"]]
+                else:
+                    removed = [i for i, m in enumerate(self.messages)
+                               if r"\Deleted" in m["flags"]]
+                for i in sorted(removed, reverse=True):
+                    self.send(f"* {i + 1} EXPUNGE\r\n")
+                    del self.messages[i]
+                self.send(f"{tag} OK expunge done\r\n")
+            elif verb == "APPEND":
+                self.handle_append(tag, rest)
+            elif verb == "CREATE":
+                names = self.quoted(rest)
+                if names and names[0] not in self.mailboxes:
+                    self.mailboxes.append(names[0])
+                self.send(f"{tag} OK create done\r\n")
+            elif verb == "DELETE":
+                names = self.quoted(rest)
+                if names and names[0] in self.mailboxes:
+                    self.mailboxes.remove(names[0])
+                self.send(f"{tag} OK delete done\r\n")
+            elif verb == "RENAME":
+                names = self.quoted(rest)
+                if len(names) >= 2 and names[0] in self.mailboxes:
+                    self.mailboxes[self.mailboxes.index(names[0])] = names[1]
+                self.send(f"{tag} OK rename done\r\n")
+            elif verb in ("SUBSCRIBE", "UNSUBSCRIBE", "CLOSE"):
+                self.send(f"{tag} OK {verb.lower()} done\r\n")
+            elif verb == "IDLE":
+                self.send("+ idling\r\n")
+                self.send(f"* {len(self.messages)} EXISTS\r\n")
+                line2 = self.readline()
+                if line2 is None:
+                    return
+                self.send(f"{tag} OK idle done\r\n")
             elif verb == "NOOP":
                 self.send(f"{tag} OK noop done\r\n")
             elif verb == "LOGOUT":
@@ -192,6 +294,132 @@ class Session:
                 return
             else:
                 self.send(f"{tag} BAD unknown command {verb}\r\n")
+
+    def handle_authenticate(self, tag, rest):
+        parts = rest.split(" ")
+        mech = parts[0].upper()
+        initial = parts[1] if len(parts) > 1 else ""
+        if mech in ("XOAUTH2", "OAUTHBEARER"):
+            try:
+                raw = base64.b64decode(initial)
+            except Exception:
+                raw = b""
+            ok = (f"auth=Bearer {self.args.token}".encode() in raw
+                  and self.args.user.encode() in raw)
+            if ok:
+                self.send(f"{tag} OK authenticate done\r\n")
+            else:
+                error = base64.b64encode(
+                    b'{"status":"401","schemes":"bearer","scope":"mail"}'
+                ).decode()
+                self.send(f"+ {error}\r\n")
+                self.readline()
+                self.send(f"{tag} NO authenticate failed\r\n")
+        elif mech == "CRAM-MD5":
+            challenge = base64.b64encode(CRAM_CHALLENGE.encode()).decode()
+            self.send(f"+ {challenge}\r\n")
+            reply = base64.b64decode(self.readline() or "").decode("utf-8", "replace")
+            digest = hmac.new(
+                self.args.password.encode(), CRAM_CHALLENGE.encode(), hashlib.md5
+            ).hexdigest()
+            if reply == f"{self.args.user} {digest}":
+                self.send(f"{tag} OK authenticate done\r\n")
+            else:
+                self.send(f"{tag} NO authenticate failed\r\n")
+        else:
+            self.send(f"{tag} BAD unknown mechanism\r\n")
+
+    def handle_fetch(self, tag, rest, uid_mode):
+        fields = rest.split(" ", 1)
+        indexes = self.seq_set(fields[0], uid_mode)
+        items = fields[1].upper() if len(fields) > 1 else ""
+        for i in indexes:
+            msg = self.messages[i]
+            size = len((msg["headers"] + msg["body"]).encode())
+            flags = " ".join(msg["flags"])
+            head = f"* {i + 1} FETCH (UID {msg['uid']} FLAGS ({flags}) RFC822.SIZE {size} "
+            if "ENVELOPE" in items:
+                self.send(head + f"ENVELOPE {msg['envelope']})\r\n")
+            elif "BODYSTRUCTURE" in items:
+                self.send(head + f"BODYSTRUCTURE {msg['structure']})\r\n")
+            else:
+                if "BODY.PEEK[HEADER]" in items or "BODY[HEADER]" in items:
+                    payload, name = msg["headers"], "BODY[HEADER]"
+                elif "BODY.PEEK[TEXT]" in items or "BODY[TEXT]" in items:
+                    payload, name = msg["body"], "BODY[TEXT]"
+                else:
+                    payload, name = msg["headers"] + msg["body"], "BODY[]"
+                data = payload.encode()
+                self.send(head + f"{name} {{{len(data)}}}\r\n")
+                self.conn.sendall(data)
+                self.send(")\r\n")
+        self.send(f"{tag} OK fetch done\r\n")
+
+    def handle_store(self, tag, rest, uid_mode):
+        m = re.match(r"(\S+) ([+-]?FLAGS)(\.SILENT)? \(([^)]*)\)", rest, re.I)
+        if not m:
+            self.send(f"{tag} BAD store syntax\r\n")
+            return
+        indexes = self.seq_set(m.group(1), uid_mode)
+        mode = m.group(2).upper()
+        silent = bool(m.group(3))
+        flags = [f for f in m.group(4).split(" ") if f]
+        for i in indexes:
+            msg = self.messages[i]
+            if mode == "+FLAGS":
+                for f in flags:
+                    if f not in msg["flags"]:
+                        msg["flags"].append(f)
+            elif mode == "-FLAGS":
+                msg["flags"] = [f for f in msg["flags"] if f not in flags]
+            else:
+                msg["flags"] = list(flags)
+            if not silent:
+                self.send(
+                    f"* {i + 1} FETCH (UID {msg['uid']} "
+                    f"FLAGS ({' '.join(msg['flags'])}))\r\n"
+                )
+        self.send(f"{tag} OK store done\r\n")
+
+    def handle_append(self, tag, rest):
+        m = re.search(r"\{(\d+)\}$", rest)
+        if not m:
+            self.send(f"{tag} BAD append needs a literal\r\n")
+            return
+        size = int(m.group(1))
+        flags_match = re.search(r"\(([^)]*)\)", rest)
+        flags = flags_match.group(1).split(" ") if flags_match else []
+        flags = [f for f in flags if f]
+        self.send("+ ready for literal\r\n")
+        data = self.read_exact(size)
+        if data is None:
+            return
+        self.readline()  # trailing CRLF after the literal
+        text = data.decode("utf-8", "replace")
+        head, _, body = text.partition("\r\n\r\n")
+        uid = self.next_uid
+        self.next_uid += 1
+        subject = ""
+        for line in head.split("\r\n"):
+            if line.lower().startswith("subject:"):
+                subject = line.split(":", 1)[1].strip()
+        self.messages.append(
+            {
+                "uid": uid,
+                "flags": flags,
+                "headers": head + "\r\n\r\n",
+                "body": body,
+                "envelope": (
+                    f'(NIL "{subject}" NIL NIL NIL NIL NIL NIL NIL '
+                    f'"<appended-{uid}@example.com>")'
+                ),
+                "structure": (
+                    '("text" "plain" ("charset" "utf-8") NIL NIL '
+                    f'"7bit" {len(body.encode())} 1 NIL NIL NIL)'
+                ),
+            }
+        )
+        self.send(f"{tag} OK [APPENDUID 42 {uid}] append done\r\n")
 
 
 def main():
@@ -202,6 +430,7 @@ def main():
     ap.add_argument("--key", default="")
     ap.add_argument("--user", default="ana@example.com")
     ap.add_argument("--password", default="secret")
+    ap.add_argument("--token", default="test-token")
     args = ap.parse_args()
     if args.mode != "plain" and not (args.cert and args.key):
         sys.exit("--cert and --key are required for TLS modes")

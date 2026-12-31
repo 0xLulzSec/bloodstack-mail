@@ -1,0 +1,1139 @@
+namespace bloodstack_mail
+
+// bloodstack-mail: DKIM signing and verification (RFC 6376,
+// RFC 8301, RFC 8463) plus the MD5 / HMAC-MD5 that CRAM-MD5
+// needs, in pure Blood. Algorithms: rsa-sha256 with a PEM
+// PKCS#1 or PKCS#8 private key (1024-4096 bit), and
+// ed25519-sha256 with a 32-byte seed (base64 or PKCS#8 PEM).
+// Canonicalization: relaxed/relaxed (default), simple/simple,
+// or either mix. The RSA private operation is a textbook
+// Montgomery modexp: correct, but not constant-time, so do not
+// sign with a key whose use an attacker can time precisely.
+
+pub struct DkimConfig {
+    domain: str = "",
+    selector: str = "",
+    // RSA: PEM private key. Ed25519: base64 32-byte seed or PEM.
+    private_key: str = "",
+    // "rsa-sha256" or "ed25519-sha256"; empty picks from the key.
+    algorithm: str = "",
+    canonicalization: str = "relaxed/relaxed",
+    // Header names to sign; empty uses a default set, filtered to
+    // the headers actually present. "from" is always included.
+    headers: Vec<str> = [],
+    identity: str = "",
+    timestamp: u64 = 0,
+    expires: u64 = 0,
+    // List "from" one extra time so a second From header added
+    // in transit breaks the signature.
+    oversign_from: bool = true,
+}
+
+// ---------- MD5 (RFC 1321) and HMAC-MD5 ----------
+
+fn md5_k(i: u64) -> u64 {
+    let k: Vec<u64> = [
+        3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313,
+        1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329,
+        4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448,
+        568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562,
+        4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656,
+        681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645,
+        4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497,
+        1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745,
+    ]
+    k[i]
+}
+
+fn md5_s(i: u64) -> u64 {
+    let round = i / 16
+    let step = i % 4
+    if round == 0 { return [7u64, 12, 17, 22][step] }
+    if round == 1 { return [5u64, 9, 14, 20][step] }
+    if round == 2 { return [4u64, 11, 16, 23][step] }
+    [6u64, 10, 15, 21][step]
+}
+
+fn rotl32(x: u64, s: u64) -> u64 {
+    ((x << s) | (x >> (32 - s))) & 4294967295
+}
+
+pub fn md5_bytes(data: Vec<u8>) -> Vec<u8> {
+    let msg = data.clone()
+    let bit_len = data.len() * 8
+    msg.push(128)
+    loop {
+        if msg.len() % 64 == 56 { break }
+        msg.push(0)
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        msg.push(((bit_len >> (i * 8)) & 255).to_u8())
+        i = i + 1
+    }
+    let a0: u64 = 1732584193
+    let b0: u64 = 4023233417
+    let c0: u64 = 2562383102
+    let d0: u64 = 271733878
+    let chunk: u64 = 0
+    loop {
+        if chunk >= msg.len() { break }
+        let m = Vec.new<u64>()
+        let j: u64 = 0
+        loop {
+            if j >= 16 { break }
+            let at = chunk + j * 4
+            m.push(msg[at].to_u64() | (msg[at + 1].to_u64() << 8) | (msg[at + 2].to_u64() << 16) | (msg[at + 3].to_u64() << 24))
+            j = j + 1
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        let i2: u64 = 0
+        loop {
+            if i2 >= 64 { break }
+            let f: u64 = 0
+            let g: u64 = 0
+            if i2 < 16 {
+                f = (b & c) | ((b ^ 4294967295) & d)
+                g = i2
+            } else if i2 < 32 {
+                f = (d & b) | ((d ^ 4294967295) & c)
+                g = (5 * i2 + 1) % 16
+            } else if i2 < 48 {
+                f = b ^ c ^ d
+                g = (3 * i2 + 5) % 16
+            } else {
+                f = c ^ (b | (d ^ 4294967295))
+                g = (7 * i2) % 16
+            }
+            let sum = (a + f + md5_k(i2) + m[g]) & 4294967295
+            let next_b = (b + rotl32(sum, md5_s(i2))) & 4294967295
+            a = d
+            d = c
+            c = b
+            b = next_b
+            i2 = i2 + 1
+        }
+        a0 = (a0 + a) & 4294967295
+        b0 = (b0 + b) & 4294967295
+        c0 = (c0 + c) & 4294967295
+        d0 = (d0 + d) & 4294967295
+        chunk = chunk + 64
+    }
+    let out = Vec.new<u8>()
+    for word in [a0, b0, c0, d0] {
+        let i3: u64 = 0
+        loop {
+            if i3 >= 4 { break }
+            out.push(((word >> (i3 * 8)) & 255).to_u8())
+            i3 = i3 + 1
+        }
+    }
+    out
+}
+
+pub fn hmac_md5(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let k = if key.len() > 64 { md5_bytes(key) } else { key.clone() }
+    loop {
+        if k.len() >= 64 { break }
+        k.push(0)
+    }
+    let inner = Vec.new<u8>()
+    let outer = Vec.new<u8>()
+    for b in k {
+        inner.push(b ^ 54)
+        outer.push(b ^ 92)
+    }
+    for b in data { inner.push(b) }
+    let inner_hash = md5_bytes(inner)
+    for b in inner_hash { outer.push(b) }
+    md5_bytes(outer)
+}
+
+fn sha256_vec(data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in std.crypto.sha256(data) { out.push(b) }
+    out
+}
+
+// ---------- RSA (PKCS#1 v1.5 with SHA-256) ----------
+
+pub struct RsaKey {
+    n: Vec<u8> = [],
+    e: Vec<u8> = [],
+    d: Vec<u8> = [],
+}
+
+fn limbs_of(bytes: Vec<u8>, count: u64) -> Vec<u64> {
+    let limbs = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        limbs.push(0)
+        i = i + 1
+    }
+    let pos: u64 = 0
+    loop {
+        if pos >= bytes.len() { break }
+        let from_end = bytes.len() - 1 - pos
+        let limb = from_end / 4
+        let shift = (from_end % 4) * 8
+        if limb < count {
+            limbs[limb] = limbs[limb] | (bytes[pos].to_u64() << shift)
+        }
+        pos = pos + 1
+    }
+    limbs
+}
+
+fn bytes_of_limbs(limbs: Vec<u64>, count: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let from_end = count - 1 - i
+        let limb = limbs[from_end / 4]
+        out.push(((limb >> ((from_end % 4) * 8)) & 255).to_u8())
+        i = i + 1
+    }
+    out
+}
+
+fn limbs_ge(a: Vec<u64>, b: Vec<u64>) -> bool {
+    let i = a.len()
+    loop {
+        if i == 0 { return true }
+        i = i - 1
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+}
+
+fn limbs_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let borrow: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let sub = b[i] + borrow
+        if a[i] >= sub {
+            out.push(a[i] - sub)
+            borrow = 0
+        } else {
+            out.push(a[i] + 4294967296 - sub)
+            borrow = 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// CIOS Montgomery multiplication: a * b * R^-1 mod n, R = 2^(32L).
+fn mont_mul(a: Vec<u64>, b: Vec<u64>, n: Vec<u64>, nprime: u64) -> Vec<u64> {
+    let count = n.len()
+    let t = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= count + 2 { break }
+        t.push(0)
+        i = i + 1
+    }
+    let outer: u64 = 0
+    loop {
+        if outer >= count { break }
+        let carry: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= count { break }
+            let sum = t[j] + a[j] * b[outer] + carry
+            t[j] = sum & 4294967295
+            carry = sum >> 32
+            j = j + 1
+        }
+        let sum2 = t[count] + carry
+        t[count] = sum2 & 4294967295
+        t[count + 1] = sum2 >> 32
+        let m = (t[0] * nprime) & 4294967295
+        let carry2: u64 = 0
+        let j2: u64 = 0
+        loop {
+            if j2 >= count { break }
+            let sum3 = t[j2] + m * n[j2] + carry2
+            t[j2] = sum3 & 4294967295
+            carry2 = sum3 >> 32
+            j2 = j2 + 1
+        }
+        let sum4 = t[count] + carry2
+        t[count] = sum4 & 4294967295
+        t[count + 1] = t[count + 1] + (sum4 >> 32)
+        let j3: u64 = 0
+        loop {
+            if j3 >= count { break }
+            t[j3] = t[j3 + 1]
+            j3 = j3 + 1
+        }
+        t[count] = t[count + 1]
+        t[count + 1] = 0
+        outer = outer + 1
+    }
+    let result = Vec.new<u64>()
+    let i2: u64 = 0
+    loop {
+        if i2 >= count { break }
+        result.push(t[i2])
+        i2 = i2 + 1
+    }
+    if t[count] > 0 || limbs_ge(result, n) {
+        return limbs_sub(result, n)
+    }
+    result
+}
+
+fn rsa_modexp(base: Vec<u8>, exp: Vec<u8>, modulus: Vec<u8>) -> Result<Vec<u8>, str> {
+    let n_bytes = modulus.clone()
+    loop {
+        if n_bytes.len() <= 1 || n_bytes[0] != 0 { break }
+        n_bytes = n_bytes.slice(1, n_bytes.len())
+    }
+    let bits = n_bytes.len() * 8
+    if bits < 1024 || bits > 4096 {
+        return .Err("RSA modulus must be 1024 to 4096 bits, got ${bits}")
+    }
+    if n_bytes[n_bytes.len() - 1] % 2 == 0 {
+        return .Err("RSA modulus is even")
+    }
+    let count = (n_bytes.len() + 3) / 4
+    let n = limbs_of(n_bytes, count)
+    // nprime = -n^-1 mod 2^32 by Newton iteration.
+    let inv: u64 = 1
+    let step: u64 = 0
+    loop {
+        if step >= 5 { break }
+        let nx = (n[0] * inv) & 4294967295
+        let diff = (4294967298 - nx) & 4294967295
+        inv = (inv * diff) & 4294967295
+        step = step + 1
+    }
+    let nprime = (4294967296 - inv) & 4294967295
+    // R^2 mod n by repeated doubling.
+    let r2 = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        r2.push(0)
+        i = i + 1
+    }
+    r2[0] = 1
+    let doublings = count * 64
+    let dstep: u64 = 0
+    loop {
+        if dstep >= doublings { break }
+        let carry: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= count { break }
+            let shifted = (r2[j] << 1) | carry
+            r2[j] = shifted & 4294967295
+            carry = shifted >> 32
+            j = j + 1
+        }
+        if carry > 0 || limbs_ge(r2, n) {
+            let reduced = limbs_sub(r2, n)
+            let j2: u64 = 0
+            loop {
+                if j2 >= count { break }
+                r2[j2] = reduced[j2]
+                j2 = j2 + 1
+            }
+        }
+        dstep = dstep + 1
+    }
+    let one = Vec.new<u64>()
+    let i2: u64 = 0
+    loop {
+        if i2 >= count { break }
+        one.push(if i2 == 0 { 1 } else { 0 })
+        i2 = i2 + 1
+    }
+    let base_mont = mont_mul(limbs_of(base, count), r2, n, nprime)
+    let result = mont_mul(one, r2, n, nprime)
+    let byte_at: u64 = 0
+    loop {
+        if byte_at >= exp.len() { break }
+        let bit_at: u64 = 0
+        loop {
+            if bit_at >= 8 { break }
+            result = mont_mul(result, result, n, nprime)
+            let bit = (exp[byte_at].to_u64() >> (7 - bit_at)) & 1
+            if bit == 1 {
+                result = mont_mul(result, base_mont, n, nprime)
+            }
+            bit_at = bit_at + 1
+        }
+        byte_at = byte_at + 1
+    }
+    let plain = mont_mul(result, one, n, nprime)
+    .Ok(bytes_of_limbs(plain, n_bytes.len()))
+}
+
+// ---------- DER / PEM ----------
+
+// Returns (tag, content_start, content_len, next_pos).
+fn der_tlv(data: Vec<u8>, pos: u64) -> Result<(u64, u64, u64, u64), str> {
+    if pos + 2 > data.len() { return .Err("truncated DER") }
+    let tag = data[pos].to_u64()
+    let first_len = data[pos + 1].to_u64()
+    let header: u64 = 2
+    let length: u64 = 0
+    if first_len < 128 {
+        length = first_len
+    } else {
+        let nbytes = first_len & 127
+        if nbytes == 0 || nbytes > 4 || pos + 2 + nbytes > data.len() {
+            return .Err("bad DER length")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= nbytes { break }
+            length = length * 256 + data[pos + 2 + i].to_u64()
+            i = i + 1
+        }
+        header = 2 + nbytes
+    }
+    if pos + header + length > data.len() { return .Err("DER length overruns data") }
+    .Ok((tag, pos + header, length, pos + header + length))
+}
+
+fn der_int(data: Vec<u8>, pos: u64) -> Result<(Vec<u8>, u64), str> {
+    let (tag, start, len, next) = match der_tlv(data, pos) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if tag != 2 { return .Err("expected DER INTEGER") }
+    let bytes = data.slice(start, start + len)
+    loop {
+        if bytes.len() <= 1 || bytes[0] != 0 { break }
+        bytes = bytes.slice(1, bytes.len())
+    }
+    .Ok((bytes, next))
+}
+
+fn pem_decode(text: str) -> Result<Vec<u8>, str> {
+    let body = "".clone()
+    for line in to_crlf(text).split("\r\n") {
+        let t = line.trim()
+        if t.starts_with("-----") { continue }
+        if t.contains(":") && body.is_empty() { continue }
+        body.push(t)
+    }
+    base64_decode(body)
+}
+
+fn parse_pkcs1_private(der: Vec<u8>) -> Result<RsaKey, str> {
+    let (tag, start, _, _) = match der_tlv(der, 0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if tag != 48 { return .Err("RSA private key is not a DER sequence") }
+    let (_, after_version) = match der_int(der, start) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (n, p1) = match der_int(der, after_version) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (e, p2) = match der_int(der, p1) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (d, _) = match der_int(der, p2) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    .Ok(RsaKey { n, e, d })
+}
+
+// RSA private key from PEM (PKCS#1 "RSA PRIVATE KEY" or PKCS#8
+// "PRIVATE KEY") or bare base64 DER.
+pub fn rsa_parse_private_key(text: str) -> Result<RsaKey, str> {
+    let der = match pem_decode(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("cannot decode RSA private key: ${m}"),
+    }
+    let (tag, start, _, _) = match der_tlv(der, 0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if tag != 48 { return .Err("RSA private key is not a DER sequence") }
+    let (_, p1) = match der_int(der, start) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (second_tag, _, _, p2) = match der_tlv(der, p1) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if second_tag == 2 {
+        return parse_pkcs1_private(der)
+    }
+    if second_tag == 48 {
+        // PKCS#8: version, algorithm identifier, octet string.
+        let (oct_tag, oct_start, oct_len, _) = match der_tlv(der, p2) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if oct_tag != 4 { return .Err("PKCS#8 key has no octet string") }
+        return parse_pkcs1_private(der.slice(oct_start, oct_start + oct_len))
+    }
+    .Err("unrecognized RSA private key structure")
+}
+
+// RSA public key from a DKIM p= value (base64 SubjectPublicKeyInfo),
+// a PEM public key, or base64 PKCS#1 RSAPublicKey.
+pub fn rsa_parse_public_key(text: str) -> Result<RsaKey, str> {
+    let der = match pem_decode(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("cannot decode RSA public key: ${m}"),
+    }
+    let (tag, start, _, _) = match der_tlv(der, 0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if tag != 48 { return .Err("RSA public key is not a DER sequence") }
+    let (second_tag, _, _, p2) = match der_tlv(der, start) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if second_tag == 2 {
+        let (n, p1) = match der_int(der, start) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let (e, _) = match der_int(der, p1) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        return .Ok(RsaKey { n, e, d: [] })
+    }
+    if second_tag == 48 {
+        let (bit_tag, bit_start, bit_len, _) = match der_tlv(der, p2) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if bit_tag != 3 || bit_len < 1 { return .Err("SPKI key has no bit string") }
+        let inner = der.slice(bit_start + 1, bit_start + bit_len)
+        let (inner_tag, inner_start, _, _) = match der_tlv(inner, 0) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if inner_tag != 48 { return .Err("SPKI bit string is not a sequence") }
+        let (n, p1) = match der_int(inner, inner_start) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let (e, _) = match der_int(inner, p1) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        return .Ok(RsaKey { n, e, d: [] })
+    }
+    .Err("unrecognized RSA public key structure")
+}
+
+fn der_encode_len(len: u64) -> Vec<u8> {
+    if len < 128 { return [len.to_u8()] }
+    let bytes = Vec.new<u8>()
+    let rest = len
+    loop {
+        if rest == 0 { break }
+        bytes.push((rest % 256).to_u8())
+        rest = rest / 256
+    }
+    let out = Vec.new<u8>()
+    out.push((128 + bytes.len()).to_u8())
+    let i = bytes.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        out.push(bytes[i])
+    }
+    out
+}
+
+fn der_wrap(tag: u8, content: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(tag)
+    for b in der_encode_len(content.len()) { out.push(b) }
+    for b in content { out.push(b) }
+    out
+}
+
+fn der_encode_int(bytes: Vec<u8>) -> Vec<u8> {
+    let content = Vec.new<u8>()
+    if !bytes.is_empty() && bytes[0] >= 128 { content.push(0) }
+    for b in bytes { content.push(b) }
+    der_wrap(2, content)
+}
+
+// SubjectPublicKeyInfo DER for an RSA key, as published in a
+// DKIM DNS record's p= tag (base64 of this).
+pub fn rsa_public_key_der(key: RsaKey) -> Vec<u8> {
+    let inner_content = Vec.new<u8>()
+    for b in der_encode_int(key.n) { inner_content.push(b) }
+    for b in der_encode_int(key.e) { inner_content.push(b) }
+    let inner = der_wrap(48, inner_content)
+    let bit_content = Vec.new<u8>()
+    bit_content.push(0)
+    for b in inner { bit_content.push(b) }
+    let alg_content = Vec.new<u8>()
+    // OID 1.2.840.113549.1.1.1 (rsaEncryption) + NULL
+    for b in [6u8, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0] { alg_content.push(b) }
+    let outer_content = Vec.new<u8>()
+    for b in der_wrap(48, alg_content) { outer_content.push(b) }
+    for b in der_wrap(3, bit_content) { outer_content.push(b) }
+    der_wrap(48, outer_content)
+}
+
+fn pkcs1_em(digest: Vec<u8>, k: u64) -> Result<Vec<u8>, str> {
+    // DigestInfo prefix for SHA-256.
+    let prefix: Vec<u8> = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 {
+        return .Err("RSA key too small for SHA-256 signature")
+    }
+    let em = Vec.new<u8>()
+    em.push(0)
+    em.push(1)
+    let i: u64 = 0
+    loop {
+        if i >= k - t_len - 3 { break }
+        em.push(255)
+        i = i + 1
+    }
+    em.push(0)
+    for b in prefix { em.push(b) }
+    for b in digest { em.push(b) }
+    .Ok(em)
+}
+
+// RSASSA-PKCS1-v1_5 with SHA-256 over data. Deterministic, so it
+// can be checked byte for byte against openssl.
+pub fn rsa_sign_sha256(private_key_pem: str, data: Vec<u8>) -> Result<Vec<u8>, str> {
+    let key = match rsa_parse_private_key(private_key_pem) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if key.d.is_empty() { return .Err("RSA key has no private exponent") }
+    let em = match pkcs1_em(sha256_vec(data), key.n.len()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    rsa_modexp(em, key.d, key.n)
+}
+
+pub fn rsa_verify_sha256(public_key: str, data: Vec<u8>, signature: Vec<u8>) -> Result<bool, str> {
+    let key = match rsa_parse_public_key(public_key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if signature.len() != key.n.len() { return .Ok(false) }
+    let recovered = match rsa_modexp(signature, key.e, key.n) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let expected = match pkcs1_em(sha256_vec(data), key.n.len()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let same = true
+    let i: u64 = 0
+    loop {
+        if i >= expected.len() { break }
+        if recovered[i] != expected[i] { same = false }
+        i = i + 1
+    }
+    .Ok(same)
+}
+
+// ---------- DKIM canonicalization ----------
+
+fn split_canon(canon: str) -> Result<(str, str), str> {
+    let c = lower(canon.trim())
+    if c.is_empty() { return .Ok(("simple", "simple")) }
+    let parts = c.split("/")
+    if parts.len() == 1 {
+        if parts[0] == "simple" || parts[0] == "relaxed" {
+            return .Ok((parts[0].clone(), "simple"))
+        }
+        return .Err("unknown DKIM canonicalization: ${canon}")
+    }
+    if parts.len() == 2
+        && (parts[0] == "simple" || parts[0] == "relaxed")
+        && (parts[1] == "simple" || parts[1] == "relaxed") {
+        return .Ok((parts[0].clone(), parts[1].clone()))
+    }
+    .Err("unknown DKIM canonicalization: ${canon}")
+}
+
+// Canonicalize a body (everything after the blank line).
+// mode is "simple" or "relaxed".
+pub fn dkim_canonicalize_body(body: str, mode: str) -> str {
+    let flat = to_crlf(body)
+    if lower(mode) == "simple" {
+        let lines = flat.split("\r\n")
+        let end = lines.len()
+        loop {
+            if end == 0 || !lines[end - 1].is_empty() { break }
+            end = end - 1
+        }
+        if end == 0 { return "\r\n".clone() }
+        let out = "".clone()
+        let i: u64 = 0
+        loop {
+            if i >= end { break }
+            out.push(lines[i])
+            out.push("\r\n")
+            i = i + 1
+        }
+        return out
+    }
+    // relaxed: squeeze WSP runs, trim line ends, drop trailing
+    // empty lines; an empty body canonicalizes to empty.
+    let kept = Vec.new<str>()
+    for line in flat.split("\r\n") {
+        let squeezed = "".clone()
+        let pending_space = false
+        let i: u64 = 0
+        loop {
+            if i >= line.len() { break }
+            let b = line.byte(i)
+            if b == 32 || b == 9 {
+                pending_space = true
+            } else {
+                if pending_space { squeezed.push(" ") }
+                pending_space = false
+                squeezed.push(line[i..i + 1])
+            }
+            i = i + 1
+        }
+        kept.push(squeezed)
+    }
+    let end = kept.len()
+    loop {
+        if end == 0 || !kept[end - 1].is_empty() { break }
+        end = end - 1
+    }
+    let out = "".clone()
+    let i2: u64 = 0
+    loop {
+        if i2 >= end { break }
+        out.push(kept[i2])
+        out.push("\r\n")
+        i2 = i2 + 1
+    }
+    out
+}
+
+// Canonicalize one header field given as "Name: value" possibly
+// folded over several lines, without the trailing CRLF.
+pub fn dkim_canonicalize_header(raw: str, mode: str) -> str {
+    if lower(mode) == "simple" {
+        return to_crlf(raw)
+    }
+    let colon = find_opt(raw, ":", 0)
+    if colon is .None { return lower(raw.trim()) }
+    let at = colon ?? 0
+    let name = lower(raw[0..at].trim())
+    let value = raw[at + 1..raw.len()].clone()
+    let squeezed = "".clone()
+    let pending_space = false
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            pending_space = true
+        } else {
+            if pending_space && !squeezed.is_empty() { squeezed.push(" ") }
+            pending_space = false
+            squeezed.push(value[i..i + 1])
+        }
+        i = i + 1
+    }
+    "${name}:${squeezed}"
+}
+
+struct RawHeader {
+    name: str = "",
+    raw: str = "",
+}
+
+fn split_message(mime: str) -> (Vec<RawHeader>, str) {
+    let flat = to_crlf(mime)
+    let sep = find_opt(flat, "\r\n\r\n", 0)
+    let head = "".clone()
+    let body = "".clone()
+    if sep is .Some(at) {
+        head = flat[0..at].clone()
+        body = flat[at + 4..flat.len()].clone()
+    } else {
+        head = flat.clone()
+    }
+    let headers = Vec.new<RawHeader>()
+    for line in head.split("\r\n") {
+        if (line.starts_with(" ") || line.starts_with("\t")) && !headers.is_empty() {
+            let last = headers[headers.len() - 1].clone()
+            last.raw = "${last.raw}\r\n${line}"
+            headers[headers.len() - 1] = last
+            continue
+        }
+        let colon = find_opt(line, ":", 0)
+        if colon is .Some(at) {
+            headers.push(RawHeader { name: lower(line[0..at].trim()), raw: line.clone() })
+        }
+    }
+    (headers, body)
+}
+
+// Header hash input: each named header canonicalized + CRLF,
+// bottom-most unused instance first, then the DKIM-Signature
+// header itself (b= empty) with no trailing CRLF.
+fn dkim_header_blob(headers: Vec<RawHeader>, names: Vec<str>, sig_header: str, mode: str) -> str {
+    let used = Vec.new<bool>()
+    for _h in headers { used.push(false) }
+    let blob = "".clone()
+    for name in names {
+        let want = lower(name.trim())
+        let found = "".clone()
+        let i = headers.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            if !used[i] && headers[i].name == want {
+                used[i] = true
+                found = headers[i].raw.clone()
+                break
+            }
+        }
+        if found.is_empty() {
+            blob.push("${want}:\r\n")
+        } else {
+            blob.push(dkim_canonicalize_header(found, mode))
+            blob.push("\r\n")
+        }
+    }
+    blob.push(dkim_canonicalize_header(sig_header, mode))
+    blob
+}
+
+fn ed25519_seed_from_key(text: str) -> Result<Vec<u8>, str> {
+    let trimmed = text.trim()
+    if trimmed.contains("-----") {
+        let der = match pem_decode(trimmed) {
+            .Ok(v) => v,
+            .Err(m) => return .Err("cannot decode Ed25519 key: ${m}"),
+        }
+        // PKCS#8: SEQ { version, algId, OCTET { OCTET seed } }
+        let (tag, start, _, _) = match der_tlv(der, 0) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if tag != 48 { return .Err("Ed25519 key is not a DER sequence") }
+        let (_, p1) = match der_int(der, start) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let (_, _, _, p2) = match der_tlv(der, p1) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        let (oct_tag, oct_start, oct_len, _) = match der_tlv(der, p2) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if oct_tag != 4 { return .Err("Ed25519 PKCS#8 key has no octet string") }
+        let inner = der.slice(oct_start, oct_start + oct_len)
+        let (inner_tag, inner_start, inner_len, _) = match der_tlv(inner, 0) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        if inner_tag != 4 || inner_len != 32 {
+            return .Err("Ed25519 seed must be 32 bytes")
+        }
+        return .Ok(inner.slice(inner_start, inner_start + inner_len))
+    }
+    let seed = match base64_decode(trimmed) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("Ed25519 key is not base64: ${m}"),
+    }
+    if seed.len() != 32 {
+        return .Err("Ed25519 seed must be 32 bytes, got ${seed.len()}")
+    }
+    .Ok(seed)
+}
+
+fn seed_array(seed: Vec<u8>) -> [u8; 32] {
+    [
+        seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+        seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+        seed[16], seed[17], seed[18], seed[19], seed[20], seed[21], seed[22], seed[23],
+        seed[24], seed[25], seed[26], seed[27], seed[28], seed[29], seed[30], seed[31],
+    ]
+}
+
+pub fn dkim_ed25519_public_key(seed: Vec<u8>) -> Result<Vec<u8>, str> {
+    if seed.len() != 32 { return .Err("Ed25519 seed must be 32 bytes") }
+    let out = Vec.new<u8>()
+    for b in std.crypto.ed25519_public(seed_array(seed)) { out.push(b) }
+    .Ok(out)
+}
+
+fn dkim_algorithm_for(config: DkimConfig) -> Result<str, str> {
+    let want = lower(config.algorithm.trim())
+    if want == "rsa-sha256" || want == "ed25519-sha256" {
+        return .Ok(want)
+    }
+    if !want.is_empty() {
+        return .Err("unknown DKIM algorithm: ${config.algorithm} (use rsa-sha256 or ed25519-sha256)")
+    }
+    if config.private_key.contains("RSA") {
+        return .Ok("rsa-sha256")
+    }
+    if config.private_key.contains("-----") {
+        // A bare PKCS#8 PEM could be either; try RSA, then Ed25519.
+        if rsa_parse_private_key(config.private_key) is .Ok(_) {
+            return .Ok("rsa-sha256")
+        }
+        return .Ok("ed25519-sha256")
+    }
+    .Ok("ed25519-sha256")
+}
+
+// The DNS TXT value to publish at <selector>._domainkey.<domain>
+// for the configured key: "v=DKIM1; k=...; p=...".
+pub fn dkim_dns_record(config: DkimConfig) -> Result<str, str> {
+    let algo = match dkim_algorithm_for(config) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if algo == "rsa-sha256" {
+        let key = match rsa_parse_private_key(config.private_key) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        return .Ok("v=DKIM1; k=rsa; p=${base64(rsa_public_key_der(key))}")
+    }
+    let seed = match ed25519_seed_from_key(config.private_key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let public = match dkim_ed25519_public_key(seed) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    .Ok("v=DKIM1; k=ed25519; p=${base64(public)}")
+}
+
+fn dkim_default_headers(headers: Vec<RawHeader>) -> Vec<str> {
+    let wanted: Vec<str> = [
+        "from", "to", "cc", "reply-to", "subject", "date",
+        "message-id", "mime-version", "content-type",
+    ]
+    let present = Vec.new<str>()
+    for name in wanted {
+        for h in headers {
+            if h.name == name { present.push(name.clone()); break }
+        }
+    }
+    present
+}
+
+// Sign a complete RFC 5322 message. Returns the message with a
+// DKIM-Signature header prepended. The input is normalized to
+// CRLF first; sign after final MIME building, before sending.
+pub fn dkim_sign(mime: str, config: DkimConfig) -> Result<str, str> {
+    if config.domain.is_empty() || has_crlf(config.domain) || config.domain.contains(" ") {
+        return .Err("invalid DKIM domain: ${config.domain}")
+    }
+    if config.selector.is_empty() || has_crlf(config.selector) || config.selector.contains(" ") || config.selector.contains(";") {
+        return .Err("invalid DKIM selector: ${config.selector}")
+    }
+    if config.private_key.is_empty() {
+        return .Err("DKIM private key is empty")
+    }
+    let algo = match dkim_algorithm_for(config) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let (header_mode, body_mode) = match split_canon(config.canonicalization) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let flat = to_crlf(mime)
+    let (headers, body) = split_message(flat)
+    let has_from = false
+    for h in headers { if h.name == "from" { has_from = true } }
+    if !has_from { return .Err("cannot DKIM-sign a message with no From header") }
+    let names = if config.headers.is_empty() {
+        dkim_default_headers(headers)
+    } else {
+        let list = Vec.new<str>()
+        for n in config.headers { list.push(lower(n.trim())) }
+        list
+    }
+    if !names.contains("from") {
+        return .Err("DKIM signed headers must include from")
+    }
+    if config.oversign_from {
+        names.push("from")
+    }
+    let bh = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
+    let sig = "DKIM-Signature: v=1; a=${algo}; c=${header_mode}/${body_mode}; d=${config.domain}; s=${config.selector};".clone()
+    if !config.identity.is_empty() {
+        if has_crlf(config.identity) || config.identity.contains(";") {
+            return .Err("invalid DKIM identity: ${config.identity}")
+        }
+        sig.push(" i=${config.identity};")
+    }
+    if config.timestamp > 0 { sig.push(" t=${config.timestamp};") }
+    if config.expires > 0 { sig.push(" x=${config.expires};") }
+    sig.push(" h=${std.text.join(names, ":")}; bh=${bh}; b=")
+    let blob = dkim_header_blob(headers, names, sig, header_mode)
+    let signature = Vec.new<u8>()
+    if algo == "rsa-sha256" {
+        match rsa_sign_sha256(config.private_key, std.bytes.of_str(blob)) {
+            .Ok(v) => { signature = v },
+            .Err(m) => return .Err(m.clone()),
+        }
+    } else {
+        let seed = match ed25519_seed_from_key(config.private_key) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m.clone()),
+        }
+        // RFC 8463: Ed25519 over the SHA-256 hash of the blob.
+        let digest = sha256_vec(std.bytes.of_str(blob))
+        for b in std.crypto.ed25519_sign_bytes(seed_array(seed), digest) {
+            signature.push(b)
+        }
+    }
+    .Ok("${sig}${base64(signature)}\r\n${flat}")
+}
+
+fn dkim_parse_tags(value: str) -> Vec<(str, str)> {
+    let tags = Vec.new<(str, str)>()
+    for part in value.split(";") {
+        let eq = find_opt(part, "=", 0)
+        if eq is .Some(at) {
+            let name = lower(part[0..at].trim())
+            let val = part[at + 1..part.len()].trim().clone()
+            if !name.is_empty() { tags.push((name, val)) }
+        }
+    }
+    tags
+}
+
+fn dkim_tag(tags: Vec<(str, str)>, name: str) -> str {
+    for t in tags {
+        if t.0 == name { return t.1.clone() }
+    }
+    "".clone()
+}
+
+// Verify the first DKIM-Signature header against a public key as
+// published in DNS p= (base64 SPKI for RSA, base64 raw 32-byte
+// key for Ed25519; PEM also accepted for RSA). Returns Ok(false)
+// for a well-formed signature that does not verify, Err for a
+// malformed signature or key. This checks one signature only;
+// DMARC alignment and DNS lookup are the caller's job.
+pub fn dkim_verify(mime: str, public_key: str) -> Result<bool, str> {
+    let flat = to_crlf(mime)
+    let (headers, body) = split_message(flat)
+    let sig_raw = "".clone()
+    for h in headers {
+        if h.name == "dkim-signature" { sig_raw = h.raw.clone(); break }
+    }
+    if sig_raw.is_empty() { return .Err("message has no DKIM-Signature header") }
+    let colon = find_opt(sig_raw, ":", 0) ?? 0
+    let unfolded = sig_raw[colon + 1..sig_raw.len()].clone().replace("\r\n", " ")
+    let tags = dkim_parse_tags(unfolded)
+    if dkim_tag(tags, "v") != "1" { return .Err("unsupported DKIM version") }
+    let algo = lower(dkim_tag(tags, "a"))
+    if algo != "rsa-sha256" && algo != "ed25519-sha256" {
+        return .Err("unsupported DKIM algorithm: ${algo}")
+    }
+    let (header_mode, body_mode) = match split_canon(dkim_tag(tags, "c")) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let names = Vec.new<str>()
+    for n in dkim_tag(tags, "h").split(":") {
+        let name = lower(n.trim())
+        if !name.is_empty() { names.push(name) }
+    }
+    if !names.contains("from") {
+        return .Err("DKIM signature does not sign From")
+    }
+    let bh = dkim_tag(tags, "bh").replace(" ", "").replace("\t", "")
+    let body_hash = base64(sha256_vec(std.bytes.of_str(dkim_canonicalize_body(body, body_mode))))
+    if bh != body_hash { return .Ok(false) }
+    let b_value = dkim_tag(tags, "b").replace(" ", "").replace("\t", "")
+    let signature = match base64_decode(b_value) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    // Rebuild the signature header with b= emptied: cut the raw
+    // header at the b= tag value, keeping everything before it.
+    let sig_empty = dkim_empty_b(sig_raw)
+    // The signature header itself is not part of the signed set;
+    // remove it from the candidate headers so an h= entry naming
+    // dkim-signature cannot pick it up.
+    let rest = Vec.new<RawHeader>()
+    let skipped = false
+    for h in headers {
+        if !skipped && h.name == "dkim-signature" {
+            skipped = true
+            continue
+        }
+        rest.push(h.clone())
+    }
+    let blob = dkim_header_blob(rest, names, sig_empty, header_mode)
+    if algo == "rsa-sha256" {
+        return rsa_verify_sha256(public_key, std.bytes.of_str(blob), signature)
+    }
+    let public = match base64_decode(public_key.trim()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("cannot decode Ed25519 public key: ${m}"),
+    }
+    if public.len() != 32 {
+        return .Err("Ed25519 public key must be 32 bytes, got ${public.len()}")
+    }
+    if signature.len() != 64 { return .Ok(false) }
+    let digest = sha256_vec(std.bytes.of_str(blob))
+    .Ok(std.crypto.ed25519_verify_bytes(seed_array(public), digest, signature) is .Valid)
+}
+
+fn dkim_empty_b(sig_raw: str) -> str {
+    // Find the b= tag: start of value, or after "; b=" / ";b=".
+    let lower_raw = lower(sig_raw)
+    let at = find_opt(lower_raw, "; b=", 0)
+    let value_start: u64 = 0
+    if at is .Some(pos) {
+        value_start = pos + 4
+    } else {
+        let at2 = find_opt(lower_raw, ";b=", 0)
+        if at2 is .Some(pos2) {
+            value_start = pos2 + 3
+        } else {
+            return sig_raw.clone()
+        }
+    }
+    // The b= value runs to the next ";" or the end of the header.
+    let semi = find_opt(sig_raw, ";", value_start)
+    if semi is .Some(end) {
+        return "${sig_raw[0..value_start]}${sig_raw[end..sig_raw.len()]}"
+    }
+    sig_raw[0..value_start].clone()
+}

@@ -304,7 +304,7 @@ test "imap command builders" {
     assert imap_search_cmd("a004", "UNSEEN", false) == "a004 SEARCH UNSEEN\r\n"
     assert imap_search_cmd("a004", "UNSEEN", true) == "a004 UID SEARCH UNSEEN\r\n"
     let fetch = imap_fetch_cmd("a005", "1:2", "headers", false)
-    assert match fetch { .Ok(v) => v == "a005 FETCH 1:2 (UID FLAGS BODY.PEEK[HEADER])\r\n", .Err(_) => false }
+    assert match fetch { .Ok(v) => v == "a005 FETCH 1:2 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])\r\n", .Err(_) => false }
     assert imap_fetch_cmd("a005", "1", "bogus", false) is .Err(_)
     assert imap_valid_seq_set("1")
     assert imap_valid_seq_set("1:5")
@@ -431,6 +431,8 @@ test "imap live against mock (env gated)" {
                 tls: std.sys.Env.var("IMAP_TEST_TLS") ?? "plain",
                 tls_root_pem: std.sys.Env.var("IMAP_TEST_ROOT") ?? "",
                 tls_server_name: std.sys.Env.var("IMAP_TEST_NAME") ?? "",
+                auth: std.sys.Env.var("IMAP_TEST_AUTH") ?? "login",
+                oauth_token: std.sys.Env.var("IMAP_TEST_TOKEN") ?? "",
             }
             let session = match imap_connect_login(config) {
                 .Ok(v) => v,
@@ -486,9 +488,408 @@ test "imap live against mock (env gated)" {
             let (s8, bad_r) = imap_search(move s7, "ALL\r\nLOGOUT")
             assert bad_r is .Err(_)
 
-            let bye = imap_logout(move s8)
+            // Extended operations on the same session.
+            let (s9, env_r) = imap_fetch(move s8, "2", "envelope")
+            let envs = match env_r { .Ok(v) => v, .Err(_) => [] }
+            assert envs.len() == 1
+            assert envs[0].envelope.subject == "Pesan kedua"
+            assert envs[0].envelope.from == "Citra <citra@example.com>"
+            assert envs[0].envelope.message_id == "<t2@example.com>"
+            assert envs[0].size > 0
+
+            let (s10, struct_r) = imap_fetch(move s9, "2", "structure")
+            let structs = match struct_r { .Ok(v) => v, .Err(_) => [] }
+            assert structs.len() == 1
+            assert structs[0].parts.len() == 2
+            assert structs[0].parts[1].filename == "laporan.pdf"
+            assert structs[0].parts[1].disposition == "attachment"
+
+            let (s11, status_r) = imap_status(move s10, "INBOX")
+            let status = match status_r { .Ok(v) => v, .Err(_) => StatusInfo {} }
+            assert status.messages == 2
+            assert status.unseen == 1
+            assert status.uid_next == 103
+
+            let (s12, idle_r) = imap_idle(move s11, 1)
+            let updates = match idle_r { .Ok(v) => v, .Err(_) => [] }
+            assert updates.len() >= 1
+            assert updates[0].contains("EXISTS")
+
+            let appended = "From: Ana <ana@example.com>\r\nTo: Budi <budi@example.com>\r\nSubject: Ketiga\r\n\r\nisi ketiga\r\n"
+            let (s13, append_r) = imap_append(move s12, "INBOX", ["\\Seen"], "", appended)
+            assert append_r is .Ok(v) && v.contains("APPENDUID")
+
+            let (s14, info2_r) = imap_select(move s13, "INBOX")
+            let info2 = match info2_r { .Ok(v) => v, .Err(_) => SelectInfo {} }
+            assert info2.exists == 3
+
+            let (s15, store_r) = imap_store(move s14, "3", "+FLAGS", ["\\Flagged"], false)
+            let stored = match store_r { .Ok(v) => v, .Err(_) => [] }
+            assert stored.len() == 1
+            assert stored[0].flags.contains("\\Flagged")
+            assert stored[0].flags.contains("\\Seen")
+
+            let (s16, unstore_r) = imap_uid_store(move s15, "103", "-FLAGS", ["\\Seen"], true)
+            assert unstore_r is .Ok(v) && v.is_empty()
+
+            let (s17, copy_r) = imap_copy(move s16, "1", "Archive")
+            assert copy_r is .Ok(_)
+            let (s18, create_r) = imap_create(move s17, "Folder Baru")
+            assert create_r is .Ok(_)
+            let (s19, rename_r) = imap_rename(move s18, "Folder Baru", "Folder Lama")
+            assert rename_r is .Ok(_)
+            let (s20, sub_r) = imap_subscribe(move s19, "Folder Lama")
+            assert sub_r is .Ok(_)
+            let (s21, boxes2_r) = imap_list(move s20, "", "*")
+            let boxes2 = match boxes2_r { .Ok(v) => v, .Err(_) => [] }
+            assert boxes2.len() == 4
+
+            let (s22, move_r) = imap_uid_move(move s21, "103", "Archive")
+            assert move_r is .Ok(_)
+            let (s23, del_flag_r) = imap_uid_store(move s22, "102", "+FLAGS", ["\\Deleted"], true)
+            assert del_flag_r is .Ok(_)
+            let (s24, expunge_r) = imap_uid_expunge(move s23, "102")
+            assert expunge_r is .Ok(_)
+            let (s25, info3_r) = imap_select(move s24, "INBOX")
+            let info3 = match info3_r { .Ok(v) => v, .Err(_) => SelectInfo {} }
+            assert info3.exists == 1
+
+            let (s26, unsub_r) = imap_unsubscribe(move s25, "Folder Lama")
+            assert unsub_r is .Ok(_)
+            let (s27, delete_r) = imap_delete(move s26, "Folder Lama")
+            assert delete_r is .Ok(_)
+            let (s28, close_r) = imap_close_mailbox(move s27)
+            assert close_r is .Ok(_)
+
+            let bye = imap_logout(move s28)
             assert bye is .Ok(_)
             std.sys.Stdio.write_out("imap live ok (${config.tls})\n")?
         }
     }
+}
+
+// ---------- OAuth2 / CRAM-MD5 / multi-message / DKIM ----------
+
+test "base64 decode and header decode" {
+    assert match base64_decode("aGVsbG8gd29ybGQ=") { .Ok(v) => (std.bytes.to_str(v) ?? "") == "hello world", .Err(_) => false }
+    assert match base64_decode("aGVs bG8=") { .Ok(v) => (std.bytes.to_str(v) ?? "") == "hello", .Err(_) => false }
+    assert base64_decode("a!b=") is .Err(_)
+    assert decode_header("=?UTF-8?B?SGFsbyDDqQ==?=") == "Halo é"
+    assert decode_header("=?UTF-8?Q?Halo_=C3=A9?=") == "Halo é"
+    assert decode_header("=?ISO-8859-1?Q?caf=E9?=") == "café"
+    assert decode_header("=?UTF-8?B?SGFsbyA=?= =?UTF-8?B?w6k=?=") == "Halo é"
+    assert decode_header("plain =?X-UNKNOWN?B?aGk=?= tail") == "plain =?X-UNKNOWN?B?aGk=?= tail"
+    assert imap_header_value_decoded("Subject: =?UTF-8?B?SGFsbyDDqQ==?=\r\n\r\n", "Subject") == "Halo é"
+}
+
+test "md5 and cram-md5 vectors" {
+    assert std.enc.hex_str(md5_bytes(std.bytes.of_str(""))) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert std.enc.hex_str(md5_bytes(std.bytes.of_str("abc"))) == "900150983cd24fb0d6963f7d28e17f72"
+    assert std.enc.hex_str(md5_bytes(std.bytes.of_str("The quick brown fox jumps over the lazy dog"))) == "9e107d9d372bb6826bd81d3542a419d6"
+    // RFC 2195 example.
+    let challenge = base64_text("<1896.697170952@postoffice.reston.mci.net>")
+    let response = cram_md5_response("tim", "tanstaaftanstaaf", challenge)
+    assert match response { .Ok(v) => v == "dGltIGI5MTNhNjAyYzdlZGE3YTQ5NWI0ZTZlNzMzNGQzODkw", .Err(_) => false }
+}
+
+test "oauth2 auth encoding and choice" {
+    assert xoauth2_response("ana@example.com", "test-token") == "dXNlcj1hbmFAZXhhbXBsZS5jb20BYXV0aD1CZWFyZXIgdGVzdC10b2tlbgEB"
+    assert oauthbearer_response("ana@example.com", "test-token") == "bixhPWFuYUBleGFtcGxlLmNvbSwBYXV0aD1CZWFyZXIgdGVzdC10b2tlbgEB"
+    assert match choose_auth_token("auto", ["PLAIN", "XOAUTH2"], true) { .Ok(v) => v == "xoauth2", .Err(_) => false }
+    assert match choose_auth_token("auto", ["PLAIN", "OAUTHBEARER"], true) { .Ok(v) => v == "oauthbearer", .Err(_) => false }
+    assert match choose_auth_token("auto", ["CRAM-MD5"], false) { .Ok(v) => v == "cram-md5", .Err(_) => false }
+    assert choose_auth_token("xoauth2", ["PLAIN"], true) is .Err(_)
+    assert choose_auth_token("bogus", ["PLAIN"], false) is .Err(_)
+}
+
+test "mock xoauth2 dialogue" {
+    let config = Config {
+        host: "smtp.example.com", port: 587,
+        username: "ana@example.com", oauth_token: "test-token",
+        helo: "example.com", tls: "starttls", auth: "auto",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-smtp.example.com\r\n250-STARTTLS\r\n250 AUTH PLAIN XOAUTH2\r\n",
+        "220 go tls\r\n",
+        "250-smtp.example.com\r\n250 AUTH PLAIN XOAUTH2\r\n",
+        "235 ok\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, sample(), replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent.len() == 9
+    assert sent[3].starts_with("AUTH XOAUTH2 dXNlcj1hbmFA")
+    assert !sent[3].contains("test-token")
+}
+
+test "mock xoauth2 error challenge" {
+    let config = Config {
+        host: "127.0.0.1", username: "ana@example.com",
+        oauth_token: "wrong", helo: "example.com", tls: "plain", auth: "xoauth2",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH XOAUTH2\r\n",
+        "334 eyJzdGF0dXMiOiI0MDEifQ==\r\n",
+        "535 bad credentials\r\n",
+    ]
+    let r = run_mock(config, sample(), replies)
+    assert match r { .Err(m) => m.contains("XOAUTH2") && !m.contains("wrong"), .Ok(_) => false }
+}
+
+test "mock cram-md5 dialogue" {
+    let config = Config {
+        host: "127.0.0.1", username: "tim", password: "tanstaaftanstaaf",
+        helo: "example.com", tls: "plain", auth: "cram-md5",
+    }
+    let challenge = base64_text("<1896.697170952@postoffice.reston.mci.net>")
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH CRAM-MD5\r\n",
+        "334 ${challenge}\r\n",
+        "235 ok\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, sample(), replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent[1] == "AUTH CRAM-MD5\r\n"
+    assert sent[2] == "dGltIGI5MTNhNjAyYzdlZGE3YTQ5NWI0ZTZlNzMzNGQzODkw\r\n"
+    assert !sent[2].contains("tanstaaftanstaaf")
+}
+
+test "mock many messages one connection" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    let second = sample()
+    second.subject = "Second".clone()
+    let replies: Vec<str> = [
+        "220 ready\r\n", "250 localhost\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued 1\r\n",
+        "250 ok\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued 2\r\n",
+    ]
+    let sent = match run_mock_many(config, [sample(), second], replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent[0] == "EHLO example.com\r\n"
+    assert sent[5] == "RSET\r\n"
+    assert sent[6] == "MAIL FROM:<ana@example.com>\r\n"
+    assert sent[9].contains("Subject: Second")
+    assert sent[10] == "QUIT\r\n"
+}
+
+test "inline image mime" {
+    let msg = sample()
+    msg.html = "<p><img src=\"cid:logo1\"></p>".clone()
+    msg.attachments = [inline_image("logo1", "image/png", std.bytes.of_str("PNGDATA"))]
+    let mime = ok_str(build_mime(msg))
+    assert mime.contains("Content-ID: <logo1>\r\n")
+    assert mime.contains("Content-Disposition: inline; filename=\"logo1\"")
+}
+
+fn ed_seed_b64() -> str { "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=" }
+
+test "dkim canonicalization" {
+    assert dkim_canonicalize_body(" C \r\nD \t E\r\n\r\n\r\n", "relaxed") == " C\r\nD E\r\n"
+    assert dkim_canonicalize_body("", "relaxed") == ""
+    assert dkim_canonicalize_body("", "simple") == "\r\n"
+    assert dkim_canonicalize_body("hello", "simple") == "hello\r\n"
+    assert dkim_canonicalize_body("hello\r\n\r\n\r\n", "simple") == "hello\r\n"
+    assert dkim_canonicalize_header("Subject:  Halo \r\n\t dunia  ", "relaxed") == "subject:Halo dunia"
+    assert dkim_canonicalize_header("Subject:  Halo ", "simple") == "Subject:  Halo "
+}
+
+test "dkim ed25519 sign and verify" {
+    let mime = ok_str(build_mime(sample()))
+    let config = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, config))
+    assert signed.starts_with("DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=example.com; s=ed1;")
+    assert signed.contains("h=from:to:subject:date:message-id:mime-version:content-type:from;")
+    let record = ok_str(dkim_dns_record(config))
+    assert record.starts_with("v=DKIM1; k=ed25519; p=")
+    let public = record[record.len() - 44..record.len()].clone()
+    assert match dkim_verify(signed, public) { .Ok(v) => v, .Err(_) => false }
+    let tampered = signed.replace("Hi Budi", "Hi Eve")
+    assert match dkim_verify(tampered, public) { .Ok(v) => !v, .Err(_) => false }
+    let tampered_header = signed.replace("Subject: Hello", "Subject: Halo")
+    assert match dkim_verify(tampered_header, public) { .Ok(v) => !v, .Err(_) => false }
+    // Simple canonicalization round-trips too.
+    let simple_config = DkimConfig {
+        domain: "example.com", selector: "ed1",
+        private_key: ed_seed_b64(), canonicalization: "simple/simple",
+    }
+    let signed_simple = ok_str(dkim_sign(mime, simple_config))
+    assert match dkim_verify(signed_simple, public) { .Ok(v) => v, .Err(_) => false }
+    assert dkim_sign(mime, DkimConfig { domain: "example.com" }) is .Err(_)
+}
+
+// Throwaway RSA-2048 test key, generated for this test suite only.
+fn rsa_test_key() -> str {
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCwh8BUyWGhk+Ax\nETp/TC40RGLermMByNZAPGtXuxLAT+vO8smlcWtkwMgPDVylIX9HeHReOZf4DNEB\nZ18XeqO8Wq9cgNWniRP/O9jeh6qEy9JypEBcmg5xdaqlQ+D6zn/D+3lVLOMvIIYx\n6/ojKfWeLmlYtMHsVzL6jdMAow1xt3OLIFD4CiMjjULwakjytIC5yNQc9f+gZH2R\n7JfVz4nhw6IGTprTjX7G9nA3/nYOt4zTrSq3YSN6bLWrZlu7MvnPNCFmNXIG5pZ/\n+V2ivsBdmKpVY5E62xLBaVwWGjq/ivZnj3Y2cQLChaB8uv0xFkcZKcXuKYnrD2lc\nU7AHOqcdAgMBAAECggEACRW3aXWis2LNmSDampYEU7bIQs8FM+CO3Cfv20g6nxCN\n4WzfwUaswPbl5NZqc+odJ4O0s2ux3TdlozWbcHUki4s8Np2/wRs+HvbIwq0HMsXd\niv5WfJ2GDENCuLYdVDL/4slklWRVvcVl+pg7G4erhww66jCFQWE8c6YMW55IkRdK\ndfLHlhY1r2o7rwIgWtP5pNJSvrFrfiZPiJAja8tPbJ+SXavgLi8aT1F039WXhk4+\nqFzF7csagH6R4McWgwmoGNO8F/oiiuBIrPURHXLEbzC8F/KbKMCX0Fe0CzM2lFQf\n8EUtF6cwVcZ2pxp6EA9s3tGoSqtTp6BHXyFSR8Er0QKBgQD3d1I/xrR4k/1NQspZ\nOjTs/1bAL2tkBsoSz3gUUsDuiWZNaaRacovRiEsjoXCQrDq3ZPWfbGL7uimlUxFS\nUa7vbiOz9C3LQ3hL14a/316dNtG8NqUXFFyGDPW5ytLUKbnPGNfq0vobswjfgzA4\npRCSXezwcqvDItRogzX2RgIjDQKBgQC2njHgUllFG5IT1MRSs3HcHeFdYZpONlGX\n/PGj3tfwwmtpRuVaUGZ+oLInWtcwyFjljbp2leMXtY3k9ZrJwig1E1V3gWH+KguO\nvkBTTT4HL0Prga/NBxIPn15VPc5CF4mrzZ3+qMyKWS9WuakKTGq8xwnRrnNpAhxz\n53dMG5/QUQKBgF6p6G65JmRRyD375MgJOiHG83qFKUGUT0yuzLKJjYAyU04dsV9g\nHhhDWOsCYLsXB0cMeeFIZv0Ak9nIUwH4eUDiEwpNyA7Pen8YrVVMrzbYt5aWGMUh\nZttorb8q1UePxqJwUHhlyIM8E5Lc7l9c1WAIShEY7JezBSoNt2DEGyEpAoGAJ7Rj\ncbtVz3G8I/WprbV4NvyEKFJ1QzYKLXqAazmjR6RtyBjy+tzqO/PiaC4XBXM56McU\n2H2kP15o+HPx8JX3Ofr3JSGLVcB8fM+emr37k4JSSR0MRQ6Zfa4Py4bBlpsZgrIU\n/O5kclwLr9Z0C1osBtlbqCw+yYD9ALI9vN1wtNECgYEA3yWDWH3/wzOOyFzH42Ir\nOHVh0+dfJIfXCF6XS3KXVbNxOnQqpyu8UYmU06OL4mvxHvr51f+6WJ8HwnPhWHFf\nWhOQtIZG+mQdMxn/WU1PIoNNtvBuLJNilxtZqsmXp9qL1nIrH7fMp8Rd2WyoDfWX\nUY86TGTUqqc1wwPkpGt5VJo=\n-----END PRIVATE KEY-----"
+}
+
+test "rsa sign matches openssl" {
+    let sig_r = rsa_sign_sha256(rsa_test_key(), std.bytes.of_str("bloodstack dkim test"))
+    let sig = match sig_r { .Ok(v) => v, .Err(_) => [] }
+    assert base64(sig) == "CIh6ZVBxtY68+0RR64PwJpz9tfIT44dPZrJzh4i3RROnjujCQLpj0I3nzw1D7A0SgtT5h9zrx0EOFzBnw7rX0vqFvYOlCrpz5+HICWE8ls4YD1Kzu4we1968ejfdH0n8vlsN9k2h9d+MZ8NZDMpaJaoD4EzsbnUDghHgmmcMQ4kB+XIzgeOxLLXsFVpAUlFK9LRtgrqHTo08JIe7zzFvZqSnznee4BK83J6XGNXOyEznkzL6VpvSBppy/myuOTvTHkrtohOuua9c79hs5rZIw7hGHFE4bN/N6Vzfktht8VbKxxDJgwRGd55Z3zaozp8n6Xnrjt29Ldq293DISgu7zQ=="
+    assert match rsa_verify_sha256("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB", std.bytes.of_str("bloodstack dkim test"), sig) {
+        .Ok(v) => v, .Err(_) => false
+    }
+    assert match rsa_verify_sha256("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB", std.bytes.of_str("other"), sig) {
+        .Ok(v) => !v, .Err(_) => false
+    }
+}
+
+test "dkim rsa sign and verify" {
+    let mime = ok_str(build_mime(sample()))
+    let config = DkimConfig {
+        domain: "example.com", selector: "rsa1",
+        private_key: rsa_test_key(), timestamp: 1700000000,
+    }
+    let signed = ok_str(dkim_sign(mime, config))
+    assert signed.contains("a=rsa-sha256")
+    let record = ok_str(dkim_dns_record(config))
+    assert record == "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB"
+    assert match dkim_verify(signed, "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB") { .Ok(v) => v, .Err(_) => false }
+    let tampered = signed.replace("Hi Budi", "Hi Eve")
+    assert match dkim_verify(tampered, "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsIfAVMlhoZPgMRE6f0wuNERi3q5jAcjWQDxrV7sSwE/rzvLJpXFrZMDIDw1cpSF/R3h0XjmX+AzRAWdfF3qjvFqvXIDVp4kT/zvY3oeqhMvScqRAXJoOcXWqpUPg+s5/w/t5VSzjLyCGMev6Iyn1ni5pWLTB7Fcy+o3TAKMNcbdziyBQ+AojI41C8GpI8rSAucjUHPX/oGR9keyX1c+J4cOiBk6a041+xvZwN/52DreM060qt2Ejemy1q2ZbuzL5zzQhZjVyBuaWf/ldor7AXZiqVWOROtsSwWlcFho6v4r2Z492NnECwoWgfLr9MRZHGSnF7imJ6w9pXFOwBzqnHQIDAQAB") { .Ok(v) => !v, .Err(_) => false }
+}
+
+test "mock dialogue carries dkim signature" {
+    let config = Config {
+        host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none",
+        dkim_domain: "example.com", dkim_selector: "ed1",
+        dkim_private_key: ed_seed_b64(),
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n", "250 localhost\r\n", "250 ok\r\n",
+        "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, sample(), replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent[4].contains("DKIM-Signature: v=1; a=ed25519-sha256")
+}
+
+// ---------- IMAP extensions (pure) ----------
+
+test "imap modified utf7" {
+    assert imap_mutf7_encode("INBOX") == "INBOX"
+    assert imap_mutf7_encode("Sent Items") == "Sent Items"
+    assert imap_mutf7_encode("Entwürfe") == "Entw&APw-rfe"
+    assert imap_mutf7_decode("Entw&APw-rfe") == "Entwürfe"
+    assert imap_mutf7_encode("A&B") == "A&-B"
+    assert imap_mutf7_decode("A&-B") == "A&B"
+    assert imap_mutf7_decode(imap_mutf7_encode("INBOX.日本語 📬")) == "INBOX.日本語 📬"
+    let boxes = imap_parse_list(["* LIST (\\HasNoChildren) \"/\" \"Entw&APw-rfe\""])
+    assert boxes[0].name == "Entwürfe"
+}
+
+test "imap envelope and structure parsing" {
+    let line = "* 2 FETCH (UID 102 FLAGS () RFC822.SIZE 999 ENVELOPE (\"Thu, 01 Jan 1970 00:01:00 +0000\" \"=?UTF-8?B?UGVzYW4ga2VkdWE=?=\" ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Citra\" NIL \"citra\" \"example.com\")) ((\"Budi\" NIL \"budi\" \"example.com\")) NIL NIL NIL \"<t2@example.com>\"))"
+    let env = imap_parse_envelope(line)
+    assert env.subject == "Pesan kedua"
+    assert env.from == "Citra <citra@example.com>"
+    assert env.to == "Budi <budi@example.com>"
+    assert env.message_id == "<t2@example.com>"
+    let structure = "((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 60 4 NIL NIL NIL)(\"application\" \"pdf\" (\"name\" \"laporan.pdf\") NIL NIL \"base64\" 1234 NIL (\"attachment\" (\"filename\" \"laporan.pdf\")) NIL) \"mixed\" (\"boundary\" \"abc\") NIL NIL)"
+    let parts = imap_parse_structure(structure)
+    assert parts.len() == 2
+    assert parts[0].part_type == "text" && parts[0].subtype == "plain"
+    assert parts[1].part_type == "application" && parts[1].subtype == "pdf"
+    assert parts[1].filename == "laporan.pdf"
+    assert parts[1].disposition == "attachment"
+    assert parts[1].size == 1234
+    let fetch_env = imap_fetch_cmd("a010", "1", "envelope", false)
+    assert match fetch_env { .Ok(v) => v.contains("ENVELOPE"), .Err(_) => false }
+}
+
+test "imap extended command builders and status" {
+    assert imap_store_cmd("a020", "1:2", "+FLAGS", ["\\Seen"], false, false) == "a020 STORE 1:2 +FLAGS (\\Seen)\r\n"
+    assert imap_store_cmd("a020", "101", "-FLAGS", ["\\Seen"], true, true) == "a020 UID STORE 101 -FLAGS.SILENT (\\Seen)\r\n"
+    assert imap_copy_cmd("a021", "1", "Archive", false) == "a021 COPY 1 \"Archive\"\r\n"
+    assert imap_move_cmd("a022", "101", "Entwürfe", true) == "a022 UID MOVE 101 \"Entw&APw-rfe\"\r\n"
+    assert imap_append_cmd("a023", "INBOX", ["\\Seen"], "", 42) == "a023 APPEND \"INBOX\" (\\Seen) {42}\r\n"
+    let status = imap_parse_status(["* STATUS \"INBOX\" (MESSAGES 3 RECENT 1 UIDNEXT 104 UIDVALIDITY 42 UNSEEN 2)"], "INBOX")
+    assert status.messages == 3 && status.uid_next == 104 && status.unseen == 2
+}
+
+test "live send many (env gated)" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let host: str = std.sys.Env.var("MAIL_TEST_HOST") ?? ""
+        let many: str = std.sys.Env.var("MAIL_TEST_MANY") ?? ""
+        if !host.is_empty() && !many.is_empty() {
+            let port_text: str = std.sys.Env.var("MAIL_TEST_PORT") ?? "10025"
+            let config = Config {
+                host,
+                port: try { std.num.parse_u64(port_text)? } catch { _ => 10025 },
+                username: std.sys.Env.var("MAIL_TEST_USER") ?? "",
+                password: std.sys.Env.var("MAIL_TEST_PASS") ?? "",
+                oauth_token: std.sys.Env.var("MAIL_TEST_TOKEN") ?? "",
+                helo: "example.com",
+                tls: std.sys.Env.var("MAIL_TEST_TLS") ?? "plain",
+                tls_root_pem: std.sys.Env.var("MAIL_TEST_ROOT") ?? "",
+                tls_server_name: std.sys.Env.var("MAIL_TEST_NAME") ?? "",
+                auth: std.sys.Env.var("MAIL_TEST_AUTH") ?? "auto",
+                dkim_domain: std.sys.Env.var("MAIL_TEST_DKIM_DOMAIN") ?? "",
+                dkim_selector: std.sys.Env.var("MAIL_TEST_DKIM_SELECTOR") ?? "",
+                dkim_private_key: std.sys.Env.var("MAIL_TEST_DKIM_KEY") ?? "",
+            }
+            let first = sample()
+            let bad = sample()
+            bad.to = [address("bad@example.com")]
+            bad.subject = "Bad rcpt".clone()
+            let third = sample()
+            third.subject = "Third".clone()
+            let results_r = send_many(config, [first, bad, third])
+            let results = match results_r { .Ok(v) => v, .Err(_) => [] }
+            assert results.len() == 3
+            assert results[0] is .Ok(_)
+            assert results[1] is .Err(_)
+            assert results[2] is .Ok(_)
+            std.sys.Stdio.write_out("live send_many ok (${config.tls}/${config.auth})\n")?
+        }
+    }
+}
+
+// ---------- interop fixtures (examples/interop_check.py) ----------
+
+test "interop blood mime exact bytes for python email" {
+    // Python email.parser reads these exact bytes in the harness.
+    let msg = Message {
+        from: named("Ana", "ana@example.com"),
+        to: [named("Budi", "budi@example.com")],
+        subject: "Halo dari Blood",
+        text: "Halo Budi,\nini email teks biasa.\n.\nBaris titik di atas aman.",
+        html: "<p>Halo <b>Budi</b>, ini versi HTML.</p>",
+        attachments: [attachment("catatan.txt", "text/plain", std.bytes.of_str("isi lampiran\n"))],
+        date: format_date(0),
+        message_id: "<contoh-1@example.com>",
+        boundary: "contoh",
+    }
+    let mime = ok_str(build_mime(msg))
+    assert mime == "From: \"Ana\" <ana@example.com>\r\nTo: \"Budi\" <budi@example.com>\r\nSubject: Halo dari Blood\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <contoh-1@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"contoh-mixed\"\r\n\r\n--contoh-mixed\r\nContent-Type: multipart/alternative; boundary=\"contoh-alt\"\r\n\r\n--contoh-alt\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHalo Budi,\r\nini email teks biasa.\r\n.\r\nBaris titik di atas aman.\r\n--contoh-alt\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n<p>Halo <b>Budi</b>, ini versi HTML.</p>\r\n--contoh-alt--\r\n--contoh-mixed\r\nContent-Type: text/plain; name=\"catatan.txt\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"catatan.txt\"\r\n\r\naXNpIGxhbXBpcmFuCg==\r\n--contoh-mixed--\r\n"
+}
+
+test "interop python email fixtures decode" {
+    // Header and attachment bytes produced by Python email below.
+    assert decode_header("Halo =?utf-8?q?=C3=A9?= interop") == "Halo é interop"
+    let addr_r = parse_address("Ana Putri <ana@example.com>")
+    assert addr_r is .Ok(v) && v.name == "Ana Putri" && v.email == "ana@example.com"
+    let att_r = base64_decode("aGVsbG8gYXR0YWNobWVudAo=")
+    assert att_r is .Ok(v) && (std.bytes.to_str(v) ?? "") == "hello attachment\n"
+    assert encode_header("Halo é interop") == "=?UTF-8?B?SGFsbyDDqSBpbnRlcm9w?="
+    assert decode_header(encode_header("Halo é interop")) == "Halo é interop"
+}
+
+test "interop smtp and imap wire fixtures" {
+    // Reply shapes Python smtplib/imaplib exchange with local servers.
+    let ehlo_r = parse_reply("250-interop.example.com\r\n250 SIZE 10485760\r\n")
+    assert ehlo_r is .Ok(v) && v.code == 250
+    let queued_r = parse_reply("250 queued\r\n")
+    assert queued_r is .Ok(v) && v.code == 250
+    let headers = "From: Ana <ana@example.com>\r\nSubject: Halo dari mock\r\n\r\n"
+    let wire = "* 1 FETCH (UID 101 FLAGS (\\Seen) BODY[HEADER] {${headers.len()}}\r\n${headers})\r\na001 OK done\r\n"
+    let resp = imap_extract(wire, "a001")
+    let fetched = imap_parse_fetch(resp.response.lines, "headers")
+    assert fetched.len() == 1 && fetched[0].uid == 101
+    assert imap_header_value(fetched[0].headers, "Subject") == "Halo dari mock"
+    assert imap_search_cmd("a002", "ALL", false) == "a002 SEARCH ALL\r\n"
 }

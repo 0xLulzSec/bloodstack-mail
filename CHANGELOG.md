@@ -8,10 +8,25 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 ### Added
 
 - IMAP client: LOGIN, CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and
-  UID SEARCH, FETCH and UID FETCH (headers, body, full message),
-  NOOP, and LOGOUT, over implicit TLS, STARTTLS, or plain local
-  connections. Tested against the local mock server in
-  `examples/mock_imap.py` in all three modes.
+  UID SEARCH, FETCH and UID FETCH (headers, body, full message,
+  envelope, body structure), APPEND, STORE and UID STORE, COPY/MOVE
+  and UID COPY/MOVE, EXPUNGE and UID EXPUNGE, CREATE/DELETE/RENAME,
+  SUBSCRIBE/UNSUBSCRIBE, STATUS, CLOSE, IDLE, NOOP, and LOGOUT,
+  over implicit TLS, STARTTLS, or plain local connections. Mailbox
+  names are modified UTF-7 on the wire. Tested against the local
+  mock server in `examples/mock_imap.py` in all three modes.
+- Multi-message SMTP sessions: `smtp_connect` / `smtp_send` /
+  `smtp_quit` and `send_many` send any number of messages over one
+  connection (RSET between transactions); `send` is unchanged.
+- OAuth2 authentication for SMTP and IMAP: XOAUTH2 and OAUTHBEARER
+  with a caller-supplied access token, plus CRAM-MD5 on both.
+- DKIM signing and verification: rsa-sha256 (PEM PKCS#1/PKCS#8,
+  1024-4096 bit) and ed25519-sha256, simple/relaxed
+  canonicalization, DNS record generation. Configured per SMTP
+  config or standalone via `dkim_sign`.
+- Inline images (`Content-ID`), RFC 2047 header decoding, and a
+  local mock SMTP server (`examples/mock_smtp.py`) for the live
+  tests.
 
 ## [0.1.0] - 2026-12-31
 
