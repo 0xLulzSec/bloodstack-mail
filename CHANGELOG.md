@@ -5,7 +5,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- NOTICE landed: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (pinned anomalyco/blood v0.0.28, MIT, Copyright (c) 2026 Anomaly; tls.awslc FFI to host AWS-LC, not vendored). Pre-tag NOTICE blocker closed.
+## [0.2.1] - 2027-01-01
+
+- Upgraded to Blood 0.0.29: workspace toolchain pin, `blood pkg update`
+  (tls / tls.io / tls.awslc now pinned at anomalyco/blood v0.0.29,
+  commit e81cbcb1b714fe58b5f7105029795fb684385674), CI installer and
+  docs updated; `blood check` and `blood test` green on 0.0.29.
+- NOTICE landed: third-party attribution for the declared tls / tls.io / tls.awslc dependencies (pinned anomalyco/blood v0.0.29, MIT, Copyright (c) 2026 Anomaly; tls.awslc FFI to host AWS-LC, not vendored). Pre-tag NOTICE blocker closed.
 
 ## [0.2.0] - 2027-01-01
 

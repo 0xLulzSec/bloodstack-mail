@@ -16,7 +16,7 @@ packages.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.2.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_mail", source: .Path { path: "../bloodstack-mail" }, caps: [.Fs, .Net, .Random], allow_ffi: true }
@@ -30,7 +30,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-mail"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -642,7 +642,7 @@ interop harness; the env-gated live tests above cover TLS against
 the mocks. Test against your provider before relying on this in
 production.
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the
+Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with the
 language.
 
 ## License
