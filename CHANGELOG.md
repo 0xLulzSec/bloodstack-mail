@@ -5,6 +5,35 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Honest-limit elimination (SCRAM + pipelining/pooling +
+  persistent outbox): SCRAM-SHA-256 client (RFC 5802/7677,
+  gs2 `n,,`, PBKDF2-HMAC-SHA256, iteration count bounded to
+  4096..600000, server-final verifier required) for SMTP AUTH
+  and IMAP AUTHENTICATE, preferred by `auth: auto` over
+  PLAIN/LOGIN/CRAM-MD5 and by IMAP `auto` over LOGIN; pure
+  helpers `scram_client_first` / `scram_client_final` /
+  `scram_verify_server_final` / `hmac_sha256` /
+  `pbkdf2_hmac_sha256`. SMTP PIPELINING for the MAIL/RCPT
+  envelope group when advertised (replies drained in order
+  on failure, DATA never pipelined, no-partial-send outcome
+  semantics unchanged), a per-config-identity connection
+  pool (`smtp_pool_new` / `checkout` / `checkin` / `close`,
+  NOOP health check, credential-fingerprinted pool key), and
+  a persistent file outbox (`outbox_enqueue` / `drain` /
+  `recover` / `list` / `read`): rendered+DKIM-signed MIME
+  stored SHA-256-checked, claim by atomic rename, accepted
+  deletes, retryable requeues with attempts+1, permanent
+  parks `.dead`, ambiguous and crashed claims park
+  `.ambiguous` and are never auto-retried. Mocks learned
+  SCRAM-SHA-256 (and PIPELINING on SMTP) for live interop.
+  149 tests declared in source (146 in tests.blood + 3 in
+  fuzz_tests.blood), 11 new. Still open, unchanged: DKIM
+  verify is one signature against a caller key (no DNS/SPF/
+  DMARC), IMAP has no CONDSTORE/QRESYNC/SORT/THREAD/quota/
+  ACL/partial-FETCH, no SASLprep, no SCRAM-PLUS channel
+  binding, outbox is unencrypted at rest with no scheduled
+  retry.
+
 - QC siklus 2 (rebase ke main, pohon lama dibuang): the
   hardening snapshot had been applied as an old tree over
   main, silently reverting the diff4/diff5 fixes (checked

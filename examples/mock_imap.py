@@ -31,6 +31,49 @@ import sys
 
 CRAM_CHALLENGE = "<98765.4321@mock.example.com>"
 
+def scram_server_exchange(initial_b64, user, password):
+    """Verify a SCRAM-SHA-256 client-first; return
+    (server_first_b64, finish) where finish(client_final_b64)
+    returns (ok, server_final_b64). Fixed mock salt/nonce."""
+    try:
+        first = base64.b64decode(initial_b64).decode()
+        assert first.startswith("n,,n=")
+        bare = first[3:]
+        attrs = dict(p.split("=", 1) for p in bare.split(","))
+        assert attrs["n"] == user
+        client_nonce = attrs["r"]
+    except Exception:
+        return None, None
+    salt = b"mock-salt-123456"
+    iterations = 4096
+    full_nonce = client_nonce + "mockservernonce"
+    server_first = (
+        f"r={full_nonce},s={base64.b64encode(salt).decode()},i={iterations}"
+    )
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+    auth_message = f"{bare},{server_first},c=biws,r={full_nonce}".encode()
+    client_sig = hmac.new(stored_key, auth_message, hashlib.sha256).digest()
+    want_proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
+    server_sig = hmac.new(server_key, auth_message, hashlib.sha256).digest()
+
+    def finish(client_final_b64):
+        try:
+            final = base64.b64decode(client_final_b64).decode()
+            proof = base64.b64decode(final.rsplit(",p=", 1)[1])
+        except Exception:
+            return False, ""
+        ok = hmac.compare_digest(proof, want_proof)
+        verifier = base64.b64encode(
+            f"v={base64.b64encode(server_sig).decode()}".encode()
+        ).decode()
+        return ok, verifier
+
+    return base64.b64encode(server_first.encode()).decode(), finish
+
+
 
 def fresh_messages():
     return [
@@ -125,7 +168,7 @@ class Session:
     def capabilities(self):
         caps = (
             "IMAP4rev1 UIDPLUS IDLE MOVE "
-            "AUTH=XOAUTH2 AUTH=OAUTHBEARER AUTH=CRAM-MD5"
+            "AUTH=XOAUTH2 AUTH=OAUTHBEARER AUTH=CRAM-MD5 AUTH=SCRAM-SHA-256"
         )
         if not self.secure and self.args.mode == "starttls":
             caps += " STARTTLS LOGINDISABLED"
@@ -327,6 +370,20 @@ class Session:
                 self.args.password.encode(), CRAM_CHALLENGE.encode(), hashlib.md5
             ).hexdigest()
             if reply == f"{self.args.user} {digest}":
+                self.send(f"{tag} OK authenticate done\r\n")
+            else:
+                self.send(f"{tag} NO authenticate failed\r\n")
+        elif mech == "SCRAM-SHA-256":
+            server_first, finish = scram_server_exchange(
+                initial, self.args.user, self.args.password)
+            if finish is None:
+                self.send(f"{tag} NO authenticate failed\r\n")
+                return
+            self.send(f"+ {server_first}\r\n")
+            ok, verifier = finish(self.readline() or "")
+            self.send(f"+ {verifier}\r\n")
+            self.readline()  # empty line ends the exchange
+            if ok:
                 self.send(f"{tag} OK authenticate done\r\n")
             else:
                 self.send(f"{tag} NO authenticate failed\r\n")

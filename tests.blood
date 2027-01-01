@@ -3421,3 +3421,312 @@ test "negative qc2 dkim canon mode closed enum" {
     assert dkim_verify(forged2, public) is .Err(m)
         && mail_error_category(m) == "validation"
 }
+
+test "scram-sha-256 rfc7677 vector" {
+    // RFC 7677 section 3 example exchange.
+    let nonce = "rOprNGfwEbeRWgbNEkqO"
+    assert ok_str(scram_client_first("user", nonce))
+        == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server_first = base64_text("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    let fin = match scram_client_final("user", "pencil", nonce, server_first) {
+        .Ok(v) => v,
+        .Err(m) => ScramClientFinal { message: "ERR:${m}" },
+    }
+    assert fin.message == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert fin.server_signature_b64 == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+    assert scram_verify_server_final(
+        base64_text("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
+        fin.server_signature_b64) is .Ok(_)
+    // Username escaping and mechanism choice.
+    assert ok_str(scram_client_first_bare("a,b=c", nonce)) == "n=a=2Cb=3Dc,r=${nonce}"
+    assert match choose_auth("auto", ["PLAIN", "SCRAM-SHA-256"]) { .Ok(v) => v == "scram-sha-256", .Err(_) => false }
+    assert match choose_auth("scram-sha-256", ["SCRAM-SHA-256"]) { .Ok(v) => v == "scram-sha-256", .Err(_) => false }
+    assert choose_auth("scram-sha-256", ["PLAIN"]) is .Err(_)
+}
+
+test "hmac-sha256 and pbkdf2 vectors" {
+    // RFC 4231 test case 1.
+    let key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        key.push(11)
+        i = i + 1
+    }
+    assert std.enc.hex_str(hmac_sha256(key, std.bytes.of_str("Hi There")))
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    let one = match pbkdf2_hmac_sha256(std.bytes.of_str("password"), std.bytes.of_str("salt"), 1, 32) {
+        .Ok(v) => v, .Err(_) => [],
+    }
+    assert std.enc.hex_str(one)
+        == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    let many = match pbkdf2_hmac_sha256(std.bytes.of_str("password"), std.bytes.of_str("salt"), 4096, 32) {
+        .Ok(v) => v, .Err(_) => [],
+    }
+    assert std.enc.hex_str(many)
+        == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    assert pbkdf2_hmac_sha256(std.bytes.of_str("p"), std.bytes.of_str("s"), 0, 32) is .Err(_)
+    assert pbkdf2_hmac_sha256(std.bytes.of_str("p"), std.bytes.of_str("s"), 600001, 32) is .Err(_)
+    assert pbkdf2_hmac_sha256(std.bytes.of_str("p"), std.bytes.of_str("s"), 1, 65) is .Err(_)
+}
+
+test "negative scram server-first refusals" {
+    let nonce = "fyko+d2lbbFgONRv9qkxdawL"
+    // Server nonce does not extend the client nonce.
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=othernoncevalue123456,s=QSXCR+Q6sek8bf92,i=4096")) is .Err(_)
+    // Iteration count below the RFC 7677 minimum / above the cap.
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=${nonce}3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4095")) is .Err(_)
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=${nonce}3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=600001")) is .Err(_)
+    // Mandatory extension, duplicate attribute, short salt,
+    // missing attribute, garbage base64.
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("m=ext,r=${nonce}3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096")) is .Err(_)
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=${nonce}3rfcNHYJY1ZVvWVs7j,r=${nonce}x,s=QSXCR+Q6sek8bf92,i=4096")) is .Err(_)
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=${nonce}3rfcNHYJY1ZVvWVs7j,s=QUJD,i=4096")) is .Err(_)
+    assert scram_client_final("user", "pencil", nonce,
+        base64_text("r=${nonce}3rfcNHYJY1ZVvWVs7j,i=4096")) is .Err(_)
+    assert scram_client_final("user", "pencil", nonce, "!!!") is .Err(_)
+    assert scram_client_final("", "pencil", nonce,
+        base64_text("r=${nonce}x,s=QSXCR+Q6sek8bf92,i=4096")) is .Err(_)
+    assert scram_client_final("user", "", nonce,
+        base64_text("r=${nonce}x,s=QSXCR+Q6sek8bf92,i=4096")) is .Err(_)
+    // Server-final: error, missing verifier, wrong verifier.
+    let sig = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+    assert scram_verify_server_final(base64_text("e=invalid-proof"), sig) is .Err(_)
+    assert scram_verify_server_final(base64_text("x=1"), sig) is .Err(_)
+    assert scram_verify_server_final(
+        base64_text("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="), sig) is .Err(_)
+    assert scram_server_final_present(base64_text("v=${sig}"))
+    assert !scram_server_final_present("2.7.0 Authentication successful")
+}
+
+test "mock scram-sha-256 dialogue" {
+    let config = Config {
+        host: "127.0.0.1", username: "user", password: "pencil",
+        helo: "example.com", tls: "plain", auth: "scram-sha-256",
+        scram_client_nonce: "rOprNGfwEbeRWgbNEkqO",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH SCRAM-SHA-256 PLAIN\r\n",
+        "334 cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=\r\n",
+        "334 dj02cnJpVFJCaTIzV3BSUi93dHVwK21NaFVaVW4vZEI1bkxUSlJzamw5NUc0PQ==\r\n",
+        "235 ok\r\n",
+        "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, sample(), replies) { .Ok(v) => v, .Err(_) => [] }
+    assert sent[1] == "AUTH SCRAM-SHA-256 biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=\r\n"
+    assert sent[2] == "Yz1iaXdzLHI9ck9wck5HZndFYmVSV2diTkVrcU8laHZZRHBXVWEyUmFUQ0FmdXhGSWxqKWhObEYkazAscD1kSHpiWmFwV0lrNGpVaE4rVXRlOXl0YWc5empmTUhnc3FtbWl6N0FuZFZRPQ==\r\n"
+    assert sent[3] == "\r\n"
+    assert !sent[2].contains("pencil")
+}
+
+test "negative mock scram bad verifier" {
+    let config = Config {
+        host: "127.0.0.1", username: "user", password: "pencil",
+        helo: "example.com", tls: "plain", auth: "scram-sha-256",
+        scram_client_nonce: "rOprNGfwEbeRWgbNEkqO",
+    }
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH SCRAM-SHA-256\r\n",
+        "334 cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=\r\n",
+        "334 ${base64_text("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")}\r\n",
+        "235 ok\r\n",
+    ]
+    let r = run_mock(config, sample(), replies)
+    assert match r { .Err(m) => m.contains("signature mismatch"), .Ok(_) => false }
+    // A bare 235 with no verifier is also refused.
+    let replies2: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 AUTH SCRAM-SHA-256\r\n",
+        "334 cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=\r\n",
+        "235 ok\r\n",
+    ]
+    assert run_mock(config, sample(), replies2) is .Err(_)
+}
+
+test "mock pipelining envelope group" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    let msg = sample()
+    msg.cc = [address("cc@example.com")]
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 PIPELINING\r\n",
+        "250 ok\r\n", "250 ok\r\n", "250 ok\r\n",
+        "354 go\r\n", "250 queued\r\n",
+    ]
+    let sent = match run_mock(config, msg, replies) { .Ok(v) => v, .Err(_) => [] }
+    // MAIL + both RCPTs arrive as ONE pipelined write element;
+    // DATA is a separate element after the envelope replies.
+    assert sent[1] == "MAIL FROM:<ana@example.com>\r\nRCPT TO:<budi@example.com>\r\nRCPT TO:<cc@example.com>\r\n"
+    assert sent[2] == "DATA\r\n"
+}
+
+test "negative mock pipelining rcpt failure drains" {
+    let config = Config { host: "127.0.0.1", helo: "example.com", tls: "plain", auth: "none" }
+    let msg = sample()
+    msg.cc = [address("cc@example.com")]
+    // Second RCPT refused; the third reply is still consumed
+    // (drained) before the error, and DATA is never sent.
+    let replies: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 PIPELINING\r\n",
+        "250 ok\r\n", "550 no such user\r\n", "250 ok\r\n",
+    ]
+    let r = run_mock(config, msg, replies)
+    assert match r { .Err(m) => m.contains("RCPT TO budi@example.com failed: 550"), .Ok(_) => false }
+    // MAIL refused: RCPT replies are drained, error names MAIL.
+    let replies2: Vec<str> = [
+        "220 ready\r\n",
+        "250-localhost\r\n250 PIPELINING\r\n",
+        "550 sender refused\r\n", "503 bad sequence\r\n", "503 bad sequence\r\n",
+    ]
+    let r2 = run_mock(config, msg, replies2)
+    assert match r2 { .Err(m) => m.contains("MAIL FROM failed: 550"), .Ok(_) => false }
+}
+
+test "smtp pool key and bounds" {
+    let a = Config {
+        host: "smtp.example.com", username: "ana@example.com",
+        password: "secret-one", tls: "starttls", auth: "auto",
+    }
+    let b = a.clone()
+    assert smtp_pool_key(a) == smtp_pool_key(b)
+    assert !smtp_pool_key(a).contains("secret-one")
+    b.password = "secret-two".clone()
+    assert smtp_pool_key(a) != smtp_pool_key(b)
+    let c = a.clone()
+    c.dkim_domain = "example.com".clone()
+    assert smtp_pool_key(a) != smtp_pool_key(c)
+    let d = a.clone()
+    d.username = "other@example.com".clone()
+    assert smtp_pool_key(a) != smtp_pool_key(d)
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        assert match smtp_pool_new(0) {
+            .Err(_) => true,
+            .Ok(v) => { smtp_pool_close(move v); false },
+        }
+        assert match smtp_pool_new(17) {
+            .Err(_) => true,
+            .Ok(v) => { smtp_pool_close(move v); false },
+        }
+        let pool = match smtp_pool_new(2) {
+            .Ok(v) => v,
+            .Err(_) => SmtpPool {},
+        }
+        assert pool.idle.is_empty()
+        assert pool.max_idle == 2
+        smtp_pool_close(move pool)
+    }
+}
+
+test "imap scram config and capability gate" {
+    let config = ImapConfig {
+        host: "imap.example.com", username: "ana@example.com",
+        password: "secret", tls: "implicit", auth: "scram-sha-256",
+    }
+    assert validate_imap_config(config) is .Ok(_)
+    let bad = config.clone()
+    bad.scram_client_nonce = "short".clone()
+    assert validate_imap_config(bad) is .Err(_)
+    assert imap_auth_capability_gate(
+        ["IMAP4rev1", "AUTH=SCRAM-SHA-256"], "SCRAM-SHA-256", true) is .Ok(_)
+    assert imap_auth_capability_gate(
+        ["IMAP4rev1", "AUTH=PLAIN"], "SCRAM-SHA-256", true) is .Err(_)
+    let smtp_bad = Config {
+        host: "smtp.example.com", username: "ana@example.com",
+        password: "secret", tls: "starttls", auth: "scram-sha-256",
+        scram_client_nonce: "has,comma,inside,it",
+    }
+    assert validate_config(smtp_bad) is .Err(_)
+}
+
+test "outbox encode decode and state mapping" {
+    let entry = OutboxEntry {
+        id: outbox_id_for("<t1@example.com>"),
+        message_id: "<t1@example.com>".clone(),
+        from_email: "ana@example.com".clone(),
+        rcpts: ["budi@example.com", "cc@example.com"],
+        mime: "From: ana@example.com\r\nSubject: Hi\r\n\r\nbody\r\n".clone(),
+        attempts: 2,
+    }
+    let encoded = ok_str(outbox_encode(entry))
+    assert encoded.starts_with("bloodstack-outbox-v1\n")
+    assert !encoded.contains("body\r\n")
+    let decoded = match outbox_decode(encoded) {
+        .Ok(v) => v,
+        .Err(_) => OutboxEntry {},
+    }
+    assert decoded.message_id == "<t1@example.com>"
+    assert decoded.rcpts.len() == 2
+    assert decoded.attempts == 2
+    assert decoded.mime.contains("Subject: Hi")
+    // Tampered MIME chunk fails the SHA-256 check.
+    let tampered = encoded.replace("mime_sha256=", "mime_sha256=00")
+    assert outbox_decode(tampered) is .Err(_)
+    assert outbox_decode("not an outbox entry") is .Err(_)
+    let bad_id = entry.clone()
+    bad_id.id = "00000000000000000000000000000000".clone()
+    assert outbox_encode(bad_id) is .Err(_)
+    // Outcome -> next state: ambiguous never retries.
+    assert outbox_next_state(send_outcome_accepted(
+        Reply { code: 250, text: "ok".clone() }, "<t1@example.com>", [])) == "done"
+    assert outbox_next_state(send_outcome_ambiguous(
+        "data", "<t1@example.com>", "transport: eof", [])) == "ambiguous"
+    assert outbox_next_state(send_outcome_rejected(
+        "RCPT TO", Reply { code: 550, text: "no".clone() },
+        "<t1@example.com>", [], [])) == "dead"
+    assert outbox_next_state(send_outcome_rejected(
+        "RCPT TO", Reply { code: 450, text: "later".clone() },
+        "<t1@example.com>", [], [])) == "retry"
+}
+
+test "outbox enqueue list recover drain-refused" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let dir = "outbox-test-tmp"
+        let _clean: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+        let config = Config {
+            host: "127.0.0.1", port: 1, helo: "example.com",
+            tls: "plain", auth: "none",
+        }
+        let entry = match outbox_enqueue(dir, config, sample()) {
+            .Ok(v) => v,
+            .Err(m) => OutboxEntry { id: "ERR:${m}" },
+        }
+        assert entry.message_id == "<t1@example.com>"
+        assert entry.rcpts.len() == 1
+        let queued = match outbox_list(dir, "outbox") { .Ok(v) => v, .Err(_) => [] }
+        assert queued.len() == 1 && queued[0] == entry.id
+        // Same Message-ID cannot double-queue.
+        assert outbox_enqueue(dir, config, sample()) is .Err(_)
+        // Drain against a closed port: Err, entry stays queued.
+        assert outbox_drain(dir, config, 10) is .Err(_)
+        let still = match outbox_list(dir, "outbox") { .Ok(v) => v, .Err(_) => [] }
+        assert still.len() == 1
+        // Simulate a crashed drain claim, then recover: the
+        // entry parks in ambiguous, never back in the queue.
+        let _renamed: bool = try {
+            std.sys.Fs.rename("${dir}/${entry.id}.outbox", "${dir}/${entry.id}.sending")?
+            true
+        } catch { _ => false }
+        assert _renamed
+        let moved = match outbox_recover(dir) { .Ok(v) => v, .Err(_) => 99 }
+        assert moved == 1
+        let amb = match outbox_list(dir, "ambiguous") { .Ok(v) => v, .Err(_) => [] }
+        assert amb.len() == 1
+        let read_back = match outbox_read(dir, entry.id, "ambiguous") {
+            .Ok(v) => v,
+            .Err(_) => OutboxEntry {},
+        }
+        assert read_back.mime.contains("Subject: Hello")
+        assert outbox_list(dir, "bogus") is .Err(_)
+        let _gone: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+        assert _gone
+    }
+}

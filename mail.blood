@@ -1,8 +1,9 @@
 namespace bloodstack_mail
 
 // bloodstack-mail: SMTP client + MIME builder in pure Blood.
-// EHLO/HELO, STARTTLS or implicit TLS, AUTH PLAIN/LOGIN/CRAM-MD5
-// and OAuth2 (XOAUTH2/OAUTHBEARER), multi-message sessions,
+// EHLO/HELO, STARTTLS or implicit TLS, AUTH PLAIN/LOGIN/CRAM-MD5/
+// SCRAM-SHA-256 and OAuth2 (XOAUTH2/OAUTHBEARER), pooled
+// multi-message sessions with SMTP PIPELINING (MAIL/RCPT group),
 // text+HTML multipart/alternative, attachments and inline images
 // as base64, optional DKIM signing (dkim.blood).
 // See README for the full API and limits.
@@ -130,10 +131,16 @@ pub struct Config {
     // "starttls" (default, required), "implicit" (TLS from connect,
     // typically port 465), or "plain" (no TLS; only for local relays).
     tls: str = "starttls",
-    // "auto" (XOAUTH2 when oauth_token is set and offered, else
-    // PLAIN, LOGIN, then CRAM-MD5), or force "plain", "login",
-    // "cram-md5", "xoauth2", "oauthbearer", "none".
+    // "auto" (XOAUTH2/OAUTHBEARER when oauth_token is set and
+    // offered, else SCRAM-SHA-256, PLAIN, LOGIN, then CRAM-MD5),
+    // or force "scram-sha-256", "plain", "login", "cram-md5",
+    // "xoauth2", "oauthbearer", "none".
     auth: str = "auto",
+    // Deterministic SCRAM client nonce for tests/interop only.
+    // Empty (the default) draws a fresh 18-byte OS-entropy nonce
+    // per AUTH; a caller-set nonce must never be reused across
+    // connections in production.
+    scram_client_nonce: str = "",
     // OAuth2 access token for XOAUTH2 / OAUTHBEARER. Obtaining and
     // refreshing the token is the caller's job; username is the
     // mailbox address the token was issued for.
@@ -1902,9 +1909,14 @@ pub fn validate_config(config: Config) -> Result<bool, str> {
     }
     let auth_mode = lower(config.auth)
     if auth_mode != "auto" && auth_mode != "plain" && auth_mode != "login"
-        && auth_mode != "cram-md5" && auth_mode != "xoauth2"
+        && auth_mode != "cram-md5" && auth_mode != "scram-sha-256"
+        && auth_mode != "xoauth2"
         && auth_mode != "oauthbearer" && auth_mode != "none" && !auth_mode.is_empty() {
         return .Err("config: unknown auth mode: ${config.auth} (use auto, plain, login, cram-md5, xoauth2, oauthbearer or none)")
+    }
+    if !config.scram_client_nonce.is_empty()
+        && !scram_nonce_ok(config.scram_client_nonce) {
+        return .Err("config: scram_client_nonce must be 16..128 printable ASCII bytes without a comma")
     }
     if !is_valid_hostname(config.host) {
         return .Err("config: invalid host: ${sanitize_wire_text(config.host)}")
@@ -2531,6 +2543,321 @@ fn cram_secrets(username: str, password: str, challenge_b64: str) -> Vec<str> {
     out
 }
 
+
+// ---------- SCRAM-SHA-256 (RFC 5802 / RFC 7677) ----------
+//
+// Client side only, gs2 header "n,," (no channel binding, so
+// this is SCRAM-SHA-256, never SCRAM-SHA-256-PLUS; the same
+// credential gates as PLAIN apply, so it still refuses plain
+// non-loopback without the explicit opt-in). Username/password
+// are used as UTF-8 bytes as-is: no SASLprep/stringprep
+// normalization is performed, so credentials that need
+// normalization must be normalized by the caller. The server
+// iteration count is bounded to 4096..600000 (RFC 7677 minimum
+// to the OWASP PBKDF2-HMAC-SHA256 work factor): a weaker or
+// absurd count is refused before any proof is computed, which
+// also caps the CPU a hostile server can make us burn.
+
+pub fn hmac_sha256(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let k = if key.len() > 64 { sha256_vec(key) } else { key.clone() }
+    loop {
+        if k.len() >= 64 { break }
+        k.push(0)
+    }
+    let inner = Vec.new<u8>()
+    let outer = Vec.new<u8>()
+    for b in k {
+        inner.push(b ^ 54)
+        outer.push(b ^ 92)
+    }
+    for b in data { inner.push(b) }
+    for b in sha256_vec(inner) { outer.push(b) }
+    sha256_vec(outer)
+}
+
+// PBKDF2-HMAC-SHA256 (RFC 8018), dklen 1..64, iterations
+// 1..600000. Out-of-range parameters are a validation error,
+// never silently clamped.
+pub fn pbkdf2_hmac_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: u64, dklen: u64) -> Result<Vec<u8>, str> {
+    if iterations == 0 || iterations > 600000 {
+        return .Err("validation: PBKDF2 iterations must be between 1 and 600000")
+    }
+    if dklen == 0 || dklen > 64 {
+        return .Err("validation: PBKDF2 dklen must be between 1 and 64")
+    }
+    let out = Vec.new<u8>()
+    let block: u64 = 1
+    loop {
+        if out.len() >= dklen { break }
+        let first = salt.clone()
+        first.push(((block >> 24) & 255).to_u8())
+        first.push(((block >> 16) & 255).to_u8())
+        first.push(((block >> 8) & 255).to_u8())
+        first.push((block & 255).to_u8())
+        let u = hmac_sha256(password, first)
+        let t = u.clone()
+        let i: u64 = 1
+        loop {
+            if i >= iterations { break }
+            u = hmac_sha256(password, u)
+            let j: u64 = 0
+            loop {
+                if j >= 32 { break }
+                t[j] = t[j] ^ u[j]
+                j = j + 1
+            }
+            i = i + 1
+        }
+        for b in t {
+            if out.len() < dklen { out.push(b) }
+        }
+        block = block + 1
+    }
+    .Ok(out)
+}
+
+fn strict_utf8(raw: Vec<u8>) -> Option<str> {
+    try { .Some(std.bytes.to_str(raw)?) } catch { _ => .None }
+}
+
+pub fn scram_nonce_ok(nonce: str) -> bool {
+    if nonce.len() < 16 || nonce.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= nonce.len() { break }
+        let b = nonce.byte(i)
+        // Printable ASCII except comma (the attribute separator).
+        if b < 33 || b > 126 || b == 44 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn scram_username_ok(username: str) -> bool {
+    !username.is_empty() && username.len() <= 256
+        && !has_ctl(username) && !username.contains("\t")
+}
+
+// "n=<escaped user>,r=<client nonce>" (client-first-bare).
+pub fn scram_client_first_bare(username: str, client_nonce: str) -> Result<str, str> {
+    if !scram_username_ok(username) {
+        return .Err("auth: SCRAM username is empty, too long, or contains a control character")
+    }
+    if !scram_nonce_ok(client_nonce) {
+        return .Err("auth: SCRAM client nonce must be 16..128 printable ASCII bytes without a comma")
+    }
+    let user = username.replace("=", "=3D").replace(",", "=2C")
+    .Ok("n=${user},r=${client_nonce}")
+}
+
+// Full client-first message "n,,n=...,r=..." (gs2 "n,," =
+// no channel binding, no authorization identity).
+pub fn scram_client_first(username: str, client_nonce: str) -> Result<str, str> {
+    match scram_client_first_bare(username, client_nonce) {
+        .Ok(bare) => .Ok("n,,${bare}"),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+pub struct ScramClientFinal {
+    // Raw client-final-message "c=biws,r=<full nonce>,p=<proof>".
+    message: str = "",
+    // base64(message), the SASL response line content.
+    message_b64: str = "",
+    // base64 server signature the server-final must carry.
+    server_signature_b64: str = "",
+}
+
+// Answer a base64 server-first message. Strict parsing: r/s/i
+// each exactly once, no mandatory extension (m=), the server
+// nonce must extend our client nonce, salt 8..64 bytes,
+// iterations 4096..600000. Anything else is refused before a
+// proof (a password oracle for this exchange) is produced.
+pub fn scram_client_final(username: str, password: str, client_nonce: str, server_first_b64: str) -> Result<ScramClientFinal, str> {
+    if password.is_empty() || password.contains("\u{0}") {
+        return .Err("auth: SCRAM password is empty or contains a NUL byte")
+    }
+    let bare = match scram_client_first_bare(username, client_nonce) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let raw = match base64_decode(server_first_b64.trim()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("auth: bad SCRAM server-first message: ${m}"),
+    }
+    if raw.len() > 1024 {
+        return .Err("auth: SCRAM server-first message is too long")
+    }
+    let server_first = match strict_utf8(raw) {
+        .Some(v) => v,
+        .None => return .Err("auth: SCRAM server-first message is not valid UTF-8"),
+    }
+    if has_ctl(server_first) {
+        return .Err("auth: SCRAM server-first message contains a control character")
+    }
+    let full_nonce = "".clone()
+    let salt_b64 = "".clone()
+    let iterations: u64 = 0
+    let seen_r = false
+    let seen_s = false
+    let seen_i = false
+    for part in server_first.split(",") {
+        if part.len() < 2 || part.byte(1) != 61 {
+            return .Err("auth: malformed SCRAM server-first attribute")
+        }
+        let name = part[0..1].clone()
+        let value = part[2..part.len()].clone()
+        if name == "m" {
+            return .Err("auth: SCRAM mandatory extension (m=) is not supported")
+        } else if name == "r" {
+            if seen_r { return .Err("auth: duplicate SCRAM server nonce") }
+            seen_r = true
+            full_nonce = value
+        } else if name == "s" {
+            if seen_s { return .Err("auth: duplicate SCRAM salt") }
+            seen_s = true
+            salt_b64 = value
+        } else if name == "i" {
+            if seen_i { return .Err("auth: duplicate SCRAM iteration count") }
+            seen_i = true
+            if value.is_empty() || value.len() > 7 {
+                return .Err("auth: malformed SCRAM iteration count")
+            }
+            let n: u64 = 0
+            let i: u64 = 0
+            loop {
+                if i >= value.len() { break }
+                let b = value.byte(i)
+                if b < 48 || b > 57 {
+                    return .Err("auth: malformed SCRAM iteration count")
+                }
+                n = n * 10 + (b - 48).to_u64()
+                i = i + 1
+            }
+            iterations = n
+        }
+        // Unknown optional attributes are ignored (RFC 5802).
+    }
+    if !seen_r || !seen_s || !seen_i {
+        return .Err("auth: SCRAM server-first message is missing r=, s= or i=")
+    }
+    if !full_nonce.starts_with(client_nonce)
+        || full_nonce.len() <= client_nonce.len()
+        || !scram_nonce_ok(full_nonce) {
+        return .Err("auth: SCRAM server nonce does not extend the client nonce")
+    }
+    if iterations < 4096 || iterations > 600000 {
+        return .Err("auth: SCRAM iteration count ${iterations} is outside 4096..600000; refusing")
+    }
+    let salt = match base64_decode(salt_b64) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("auth: bad SCRAM salt: ${m}"),
+    }
+    if salt.len() < 8 || salt.len() > 64 {
+        return .Err("auth: SCRAM salt must be 8..64 bytes")
+    }
+    let salted = match pbkdf2_hmac_sha256(std.bytes.of_str(password), salt, iterations, 32) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let without_proof = "c=biws,r=${full_nonce}"
+    let auth_message = "${bare},${server_first},${without_proof}"
+    let client_key = hmac_sha256(salted, std.bytes.of_str("Client Key"))
+    let stored_key = sha256_vec(client_key)
+    let client_sig = hmac_sha256(stored_key, std.bytes.of_str(auth_message))
+    let proof = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= 32 { break }
+        proof.push(client_key[j] ^ client_sig[j])
+        j = j + 1
+    }
+    let server_key = hmac_sha256(salted, std.bytes.of_str("Server Key"))
+    let server_sig = hmac_sha256(server_key, std.bytes.of_str(auth_message))
+    let message = "${without_proof},p=${base64(proof)}"
+    .Ok(ScramClientFinal {
+        message: message.clone(),
+        message_b64: base64_text(message),
+        server_signature_b64: base64(server_sig),
+    })
+}
+
+// Verify a base64 server-final message against the expected
+// server signature. e= is an auth failure; a missing or
+// mismatched v= means the peer did not prove it knows the
+// stored key, so the exchange must not be trusted.
+pub fn scram_verify_server_final(server_final_b64: str, expected_signature_b64: str) -> Result<bool, str> {
+    let raw = match base64_decode(server_final_b64.trim()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("auth: bad SCRAM server-final message: ${m}"),
+    }
+    if raw.len() > 1024 {
+        return .Err("auth: SCRAM server-final message is too long")
+    }
+    let text = match strict_utf8(raw) {
+        .Some(v) => v,
+        .None => return .Err("auth: SCRAM server-final message is not valid UTF-8"),
+    }
+    let verifier = "".clone()
+    let seen_v = false
+    for part in text.split(",") {
+        if part.len() < 2 || part.byte(1) != 61 {
+            return .Err("auth: malformed SCRAM server-final attribute")
+        }
+        let name = part[0..1].clone()
+        let value = part[2..part.len()].clone()
+        if name == "e" {
+            return .Err("auth: SCRAM server reported an error: ${sanitize_wire_text(value)}")
+        }
+        if name == "v" {
+            if seen_v { return .Err("auth: duplicate SCRAM server verifier") }
+            seen_v = true
+            verifier = value
+        }
+    }
+    if !seen_v {
+        return .Err("auth: SCRAM server-final message carries no verifier")
+    }
+    let got = match base64_decode(verifier) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("auth: bad SCRAM server verifier: ${m}"),
+    }
+    let want = match base64_decode(expected_signature_b64) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("auth: bad expected SCRAM signature: ${m}"),
+    }
+    if got.len() != want.len() {
+        return .Err("auth: SCRAM server signature mismatch")
+    }
+    let diff: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= got.len() { break }
+        diff = diff | (got[i] ^ want[i]).to_u64()
+        i = i + 1
+    }
+    if diff != 0 {
+        return .Err("auth: SCRAM server signature mismatch")
+    }
+    .Ok(true)
+}
+
+// True when text is base64 for a SCRAM server-final message
+// (v=... or e=...), as opposed to a human-readable SMTP 235
+// line. Used to require mutual authentication: a 235 with no
+// verifier anywhere in the exchange is not accepted.
+pub fn scram_server_final_present(text: str) -> bool {
+    let raw = match base64_decode(text.trim()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let decoded = match strict_utf8(raw) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    decoded.starts_with("v=") || decoded.starts_with("e=")
+}
+
 // Pick the AUTH mechanism for config.auth given advertised
 // mechanisms. has_token says an OAuth2 token is configured, in
 // which case "auto" prefers XOAUTH2, then OAUTHBEARER.
@@ -2545,7 +2872,7 @@ pub fn choose_auth_token(want: str, offered: Vec<str>, has_token: bool) -> Resul
 pub fn choose_auth_token_fallback(want: str, offered: Vec<str>, has_token: bool, allow_password_fallback: bool) -> Result<str, str> {
     let w = lower(want)
     if w == "none" { return .Ok("none") }
-    if w == "plain" || w == "login" || w == "cram-md5" || w == "xoauth2" || w == "oauthbearer" {
+    if w == "plain" || w == "login" || w == "cram-md5" || w == "scram-sha-256" || w == "xoauth2" || w == "oauthbearer" {
         let mech = upper(w)
         // Enforced against the EHLO advertisement: a mechanism
         // the server did not offer is never attempted, and an
@@ -2565,6 +2892,10 @@ pub fn choose_auth_token_fallback(want: str, offered: Vec<str>, has_token: bool,
         // it; refuse unless the caller explicitly opted in.
         return .Err("auth: oauth_token configured but server offers no XOAUTH2/OAUTHBEARER; refusing password fallback (set allow_password_fallback to permit it)")
     }
+    // SCRAM first among password mechanisms: the password
+    // itself never crosses the wire and the server must prove
+    // it holds the stored key.
+    if offered.contains("SCRAM-SHA-256") { return .Ok("scram-sha-256") }
     if offered.contains("PLAIN") { return .Ok("plain") }
     if offered.contains("LOGIN") { return .Ok("login") }
     if offered.contains("CRAM-MD5") { return .Ok("cram-md5") }
@@ -3010,6 +3341,52 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
                 let ok9 = expect(rr, 235, "AUTH ${upper(m)}")
                 if ok9 is .Err(e) { return .Err(e.clone()) }
             }
+        } else if m == "scram-sha-256" {
+            // Mock is pure/deterministic: a caller-set nonce is
+            // honoured, otherwise a fixed mock-only nonce makes
+            // the dialogue reproducible. The live path always
+            // draws OS entropy when no nonce is configured.
+            let nonce = if config.scram_client_nonce.is_empty() {
+                "bloodstackmocknonce01".clone()
+            } else { config.scram_client_nonce.clone() }
+            let first = match scram_client_first(config.username, nonce) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e.clone()),
+            }
+            sent.push("AUTH SCRAM-SHA-256 ${base64_text(first)}\r\n")
+            let r1 = mock_next(mut mock)
+            if r1 is .Err(e) { return .Err(e.clone()) }
+            let r1r = match r1 { .Ok(v) => v, .Err(_) => Reply {} }
+            let ok6 = expect(r1r, 334, "AUTH SCRAM-SHA-256")
+            if ok6 is .Err(e) { return .Err(e.clone()) }
+            let fin = match scram_client_final(config.username, config.password, nonce, r1r.text) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    sent.push("*\r\n")
+                    return .Err(e.clone())
+                }
+            }
+            sent.push("${fin.message_b64}\r\n")
+            let r2 = mock_next(mut mock)
+            if r2 is .Err(e) { return .Err(e.clone()) }
+            let r2r = match r2 { .Ok(v) => v, .Err(_) => Reply {} }
+            if r2r.code == 334 {
+                let verified = scram_verify_server_final(r2r.text, fin.server_signature_b64)
+                sent.push("\r\n")
+                let r3 = mock_next(mut mock)
+                if r3 is .Err(e) { return .Err(e.clone()) }
+                let r3r = match r3 { .Ok(v) => v, .Err(_) => Reply {} }
+                if verified is .Err(e) { return .Err(e.clone()) }
+                let ok7 = expect(r3r, 235, "AUTH SCRAM-SHA-256 server-final")
+                if ok7 is .Err(e) { return .Err(e.clone()) }
+            } else if r2r.code == 235 && scram_server_final_present(r2r.text) {
+                let verified = scram_verify_server_final(r2r.text, fin.server_signature_b64)
+                if verified is .Err(e) { return .Err(e.clone()) }
+            } else if r2r.code == 235 {
+                return .Err("auth: SCRAM server sent no server-final verifier; mutual authentication not proven")
+            } else {
+                return .Err("auth: AUTH SCRAM-SHA-256 failed: ${r2r.code} ${sanitize_wire_text(r2r.text)}")
+            }
         } else if m == "cram-md5" {
             sent.push("AUTH CRAM-MD5\r\n")
             let r1 = mock_next(mut mock)
@@ -3047,6 +3424,37 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
         let payload = match mime { .Ok(v) => v, .Err(_) => "".clone() }
         let limits_ok = check_smtp_limits(caps, payload)
         if limits_ok is .Err(m) { return .Err(m.clone()) }
+        if has_capability(caps, "PIPELINING") {
+            // RFC 2920 group: MAIL FROM + every RCPT TO in one
+            // write (one sent element), replies read in order.
+            // DATA is never pipelined: it is sent only after
+            // every envelope reply is known good, so one refused
+            // recipient still fails the whole message with no
+            // partial send. On failure the remaining replies
+            // are drained before the error is reported.
+            let group = mail_from_cmd_for(msg.from.email, caps, payload)
+            for rcpt in envelope_recipients(msg) {
+                group.push(rcpt_cmd(rcpt.email))
+            }
+            sent.push(group)
+            let mf = mock_next(mut mock)
+            if mf is .Err(m) { return .Err(m.clone()) }
+            let mf_r = match mf { .Ok(v) => v, .Err(_) => Reply {} }
+            let pipe_error = "".clone()
+            if mf_r.code != 250 {
+                pipe_error = "protocol: MAIL FROM failed: ${mf_r.code} ${sanitize_wire_text(mf_r.text)}"
+            }
+            for rcpt in envelope_recipients(msg) {
+                let r = mock_next(mut mock)
+                if r is .Err(m) { return .Err(m.clone()) }
+                let rr = match r { .Ok(v) => v, .Err(_) => Reply {} }
+                if pipe_error.is_empty()
+                    && rr.code != 250 && rr.code != 251 && rr.code != 252 {
+                    pipe_error = "protocol: RCPT TO ${rcpt.email} failed: ${rr.code} ${sanitize_wire_text(rr.text)}"
+                }
+            }
+            if !pipe_error.is_empty() { return .Err(pipe_error) }
+        } else {
         sent.push(mail_from_cmd_for(msg.from.email, caps, payload))
         let mf = mock_next(mut mock)
         if mf is .Err(m) { return .Err(m.clone()) }
@@ -3062,6 +3470,7 @@ fn run_mock_many_inner(config: Config, msgs: Vec<Message>, replies: Vec<str>) ->
             if rr.code != 250 && rr.code != 251 && rr.code != 252 {
                 return .Err("protocol: RCPT TO ${rcpt.email} failed: ${rr.code} ${sanitize_wire_text(rr.text)}")
             }
+        }
         }
 
         sent.push(data_cmd())
@@ -3837,7 +4246,7 @@ fn smtp_command(move conn: Conn, command: str, what: str) -> (Conn, Result<Reply
 }
 
 fn smtp_auth(move conn: Conn, config: Config, caps: Vec<str>, secure: bool, tls_mode: str) -> (Conn, Result<str, str>)
-    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
 {
     if (config.username.is_empty() && config.oauth_token.is_empty()) || lower(config.auth) == "none" {
         return (conn, .Ok("none"))
@@ -3918,6 +4327,52 @@ fn smtp_auth(move conn: Conn, config: Config, caps: Vec<str>, secure: bool, tls_
             }
         }
         return (c1, .Err("auth: AUTH ${upper(mech)} failed: ${reply.code} ${sanitize_wire_text(reply.text)}"))
+    }
+    if mech == "scram-sha-256" {
+        let nonce = if !config.scram_client_nonce.is_empty() {
+            config.scram_client_nonce.clone()
+        } else {
+            match os_random_bytes(18, "SCRAM client nonce") {
+                .Ok(v) => base64(v),
+                .Err(m) => return (conn, .Err(m.clone())),
+            }
+        }
+        let first = match scram_client_first(config.username, nonce) {
+            .Ok(v) => v,
+            .Err(m) => return (conn, .Err(m.clone())),
+        }
+        let (c1, r1) = smtp_command(move conn, "AUTH SCRAM-SHA-256 ${base64_text(first)}\r\n", "AUTH SCRAM-SHA-256")
+        let reply1 = match r1 { .Ok(v) => v, .Err(m) => return (c1, .Err(m.clone())) }
+        if reply1.code != 334 {
+            return (c1, .Err("auth: AUTH SCRAM-SHA-256 failed: ${reply1.code} ${sanitize_wire_text(reply1.text)}"))
+        }
+        let fin = match scram_client_final(config.username, config.password, nonce, reply1.text) {
+            .Ok(v) => v,
+            .Err(m) => {
+                let (cx, _cancelled) = conn_write(move c1, "*\r\n")
+                return (cx, .Err(m.clone()))
+            }
+        }
+        let (c2, r2) = smtp_command(move c1, "${fin.message_b64}\r\n", "AUTH SCRAM-SHA-256 response")
+        let reply2 = match r2 { .Ok(v) => v, .Err(m) => return (c2, .Err(m.clone())) }
+        if reply2.code == 334 {
+            let verified = scram_verify_server_final(reply2.text, fin.server_signature_b64)
+            let (c3, r3) = smtp_command(move c2, "\r\n", "AUTH SCRAM-SHA-256 server-final")
+            let reply3 = match r3 { .Ok(v) => v, .Err(m) => return (c3, .Err(m.clone())) }
+            if verified is .Err(m) { return (c3, .Err(m.clone())) }
+            if reply3.code == 235 { return (c3, .Ok(mech)) }
+            return (c3, .Err("auth: AUTH SCRAM-SHA-256 failed: ${reply3.code} ${sanitize_wire_text(reply3.text)}"))
+        }
+        if reply2.code == 235 && scram_server_final_present(reply2.text) {
+            return match scram_verify_server_final(reply2.text, fin.server_signature_b64) {
+                .Ok(_) => (c2, .Ok(mech)),
+                .Err(m) => (c2, .Err(m.clone())),
+            }
+        }
+        if reply2.code == 235 {
+            return (c2, .Err("auth: SCRAM server sent no server-final verifier; mutual authentication not proven"))
+        }
+        return (c2, .Err("auth: AUTH SCRAM-SHA-256 failed: ${reply2.code} ${sanitize_wire_text(reply2.text)}"))
     }
     if mech == "cram-md5" {
         let (c1, r1) = smtp_command(move conn, "AUTH CRAM-MD5\r\n", "AUTH CRAM-MD5")
@@ -4123,6 +4578,17 @@ fn smtp_result_redacted(result: Result<str, str>, secrets: Vec<str>) -> Result<s
 fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutcome)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
 {
+    smtp_send_prepared_inner(move session, msg, "")
+}
+
+// prepared_mime non-empty (persistent outbox): the stored MIME
+// is sent verbatim -- same Message-ID, same DKIM signature --
+// instead of re-rendering from the Message. Envelope addresses
+// are still validated; the MIME itself was validated and
+// signed at enqueue time and its SHA-256 checked at decode.
+fn smtp_send_prepared_inner(move session: Smtp, msg: Message, prepared_mime: str) -> (Smtp, SendOutcome)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
+{
     // Message-ID first, before validation or DATA, so every
     // outcome variant can return it. A caller-set ID is kept
     // verbatim (validation below still refuses a malformed one).
@@ -4134,14 +4600,34 @@ fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutco
     if !session.alive {
         return (session, send_outcome_not_sent("connect", message_id, "transport: smtp session is closed", [], []))
     }
-    let checked = validate_message(out_msg)
-    if checked is .Err(m) {
-        return (session, send_outcome_not_sent("validation", message_id, m.clone(), [], []))
+    if prepared_mime.is_empty() {
+        let checked = validate_message(out_msg)
+        if checked is .Err(m) {
+            return (session, send_outcome_not_sent("validation", message_id, m.clone(), [], []))
+        }
+    } else {
+        if !is_valid_address(out_msg.from.email)
+            || envelope_recipients(out_msg).is_empty() {
+            return (session, send_outcome_not_sent("validation", message_id,
+                "validation: prepared message envelope is invalid", [], []))
+        }
+        for rcpt in envelope_recipients(out_msg) {
+            if !is_valid_address(rcpt.email) {
+                return (session, send_outcome_not_sent("validation", message_id,
+                    "validation: prepared message recipient is invalid: ${rcpt.email}", [], []))
+            }
+        }
+        if prepared_mime.len() > MAX_MESSAGE_BYTES {
+            return (session, send_outcome_not_sent("validation", message_id,
+                "budget: prepared message exceeds ${MAX_MESSAGE_BYTES} byte budget", [], []))
+        }
     }
-    let mime = match prepare_mime_random(session.config, out_msg, std.sys.Clock.wall().ns) {
-        .Ok(v) => v,
-        .Err(m) => return (session, send_outcome_not_sent("prepare", message_id, m.clone(), [], [])),
-    }
+    let mime = if prepared_mime.is_empty() {
+        match prepare_mime_random(session.config, out_msg, std.sys.Clock.wall().ns) {
+            .Ok(v) => v,
+            .Err(m) => return (session, send_outcome_not_sent("prepare", message_id, m.clone(), [], [])),
+        }
+    } else { prepared_mime.clone() }
     let limits_ok = check_smtp_limits(session.capabilities, mime)
     if limits_ok is .Err(m) {
         return (session, send_outcome_not_sent("limits", message_id, m.clone(), [], []))
@@ -4184,7 +4670,93 @@ fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutco
     let Smtp { conn: c2, config: cfg, capabilities: caps, secure: sec, redact, budget: budget1, .. } = move cur
     budget = budget1
     let accepted = Vec.new<str>()
-    let (c3, mf_r) = smtp_command(move c2, mail_from_cmd_for(out_msg.from.email, caps, mime), "MAIL FROM")
+    let conn_now = c2
+    if has_capability(caps, "PIPELINING") {
+        // RFC 2920: MAIL FROM + all RCPT TO in a single write,
+        // replies consumed in order, DATA only after every
+        // envelope reply is good (no partial send, exactly as
+        // the sequential path). A failure still drains every
+        // pipelined reply before RSET recovery, so the session
+        // framing can never desync on queued replies.
+        if smtp_unsolicited_data(conn_now.buffer) {
+            return (smtp_rebuild(move conn_now, cfg, caps, sec, true, false, redact, budget),
+                send_outcome_not_sent("MAIL FROM", message_id,
+                    "protocol: unsolicited extra SMTP reply data before MAIL FROM; session desynced", accepted, []))
+        }
+        let group = mail_from_cmd_for(out_msg.from.email, caps, mime)
+        for rcpt in envelope_recipients(out_msg) {
+            group.push(rcpt_cmd(rcpt.email))
+        }
+        let (cg, wrote) = conn_write(move conn_now, group)
+        conn_now = cg
+        if wrote is .Err(m) {
+            // A partial group may already be on the wire with
+            // replies queued; RSET recovery could consume the
+            // wrong reply. Session is dead, message not sent
+            // (DATA never started).
+            return (smtp_rebuild(move conn_now, cfg, caps, sec, true, false, redact, budget),
+                send_outcome_not_sent("MAIL FROM", message_id, "${m} during pipelined MAIL/RCPT", accepted, []))
+        }
+        let replies = Vec.new<Reply>()
+        let read_error = "".clone()
+        let want_replies = envelope_recipients(out_msg).len() + 1
+        let ri: u64 = 0
+        loop {
+            if ri >= want_replies { break }
+            let (ci, r) = conn_reply(move conn_now)
+            conn_now = ci
+            match r {
+                .Ok(reply) => {
+                    match mail_budget_charge(budget, "wire_in", "pipelined envelope", reply_wire_len(reply)) {
+                        .Ok(next) => { budget = next },
+                        .Err(m) => { if read_error.is_empty() { read_error = m.clone() } },
+                    }
+                    replies.push(reply)
+                },
+                .Err(m) => {
+                    if read_error.is_empty() { read_error = m.clone() }
+                    break
+                },
+            }
+            ri = ri + 1
+        }
+        if !read_error.is_empty() || replies.len() != want_replies {
+            let cause = if read_error.is_empty() {
+                "protocol: pipelined envelope replies incomplete; session desynced".clone()
+            } else { read_error }
+            return (smtp_rebuild(move conn_now, cfg, caps, sec, true, false, redact, budget),
+                send_outcome_not_sent("MAIL FROM", message_id, cause, accepted, []))
+        }
+        let mf = replies[0]
+        if mf.code != 250 {
+            let outcome = if mf.code >= 400 && mf.code < 600 {
+                send_outcome_rejected("MAIL FROM", mf, message_id, accepted, [])
+            } else {
+                send_outcome_not_sent("MAIL FROM", message_id,
+                    "protocol: MAIL FROM failed: ${mf.code} ${sanitize_wire_text(mf.text)}", accepted, [])
+            }
+            return smtp_fail_outcome(smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget), outcome)
+        }
+        let rcpts = envelope_recipients(out_msg)
+        let rj: u64 = 0
+        loop {
+            if rj >= rcpts.len() { break }
+            let rr = replies[rj + 1]
+            if rr.code != 250 && rr.code != 251 && rr.code != 252 {
+                let outcome = if rr.code >= 400 && rr.code < 600 {
+                    send_outcome_rejected("RCPT TO", rr, message_id, accepted, [rcpts[rj].email.clone()])
+                } else {
+                    send_outcome_not_sent("RCPT TO", message_id,
+                        "protocol: RCPT TO ${rcpts[rj].email} failed: ${rr.code} ${sanitize_wire_text(rr.text)}",
+                        accepted, [rcpts[rj].email.clone()])
+                }
+                return smtp_fail_outcome(smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget), outcome)
+            }
+            accepted.push(rcpts[rj].email.clone())
+            rj = rj + 1
+        }
+    } else {
+    let (c3, mf_r) = smtp_command(move conn_now, mail_from_cmd_for(out_msg.from.email, caps, mime), "MAIL FROM")
     let mf = match mf_r {
         .Ok(v) => v,
         .Err(m) => return smtp_fail_outcome(
@@ -4206,7 +4778,7 @@ fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutco
         }
         return smtp_fail_outcome(smtp_rebuild(move c3, cfg, caps, sec, true, true, redact, budget), outcome)
     }
-    let conn_now = c3
+    conn_now = c3
     for rcpt in envelope_recipients(out_msg) {
         let (ci, r) = smtp_command(move conn_now, rcpt_cmd(rcpt.email), "RCPT TO")
         conn_now = ci
@@ -4236,6 +4808,7 @@ fn smtp_send_outcome_inner(move session: Smtp, msg: Message) -> (Smtp, SendOutco
             return smtp_fail_outcome(smtp_rebuild(move conn_now, cfg, caps, sec, true, true, redact, budget), outcome)
         }
         accepted.push(rcpt.email.clone())
+    }
     }
     let (c4, dr_r) = smtp_command(move conn_now, data_cmd(), "DATA")
     let dr = match dr_r {
@@ -4499,4 +5072,577 @@ pub fn send_many(config: Config, msgs: Vec<Message>) -> Result<Vec<Result<str, s
         }
         .Err(m) => .Err(m.clone()),
     }
+}
+
+
+// ---------- SMTP connection pool ----------
+//
+// A pool of idle authenticated sessions for one config
+// identity. Checkout health-checks a pooled session with NOOP
+// (dead sessions are closed and the next is tried, then a
+// fresh connect), resets its aggregate budget to the config
+// budgets, and installs the checkout config (credentials
+// scrubbed, as smtp_connect leaves them) so DKIM settings are
+// the caller's current ones. Checkin returns a live session
+// to the pool up to max_idle; dead, foreign, or excess
+// sessions are closed. The pool key hashes the password/token
+// and DKIM key (never stores them in cleartext in the key), so
+// a session authenticated under different credentials is
+// never handed out for a new config.
+
+pub linear struct SmtpPool {
+    idle: Vec<Smtp> = [],
+    max_idle: u64 = 4,
+    key: str = "",
+    host: str = "",
+    port: u64 = 0,
+    username: str = "",
+    tls: str = "",
+}
+
+pub fn smtp_pool_new(max_idle: u64) -> Result<SmtpPool, str> {
+    if max_idle == 0 || max_idle > 16 {
+        return .Err("config: smtp pool max_idle must be between 1 and 16")
+    }
+    .Ok(SmtpPool { max_idle })
+}
+
+fn secret_fingerprint(secret: str) -> str {
+    if secret.is_empty() { return "-".clone() }
+    std.enc.hex_str(sha256_vec(std.bytes.of_str(secret)))
+}
+
+// Identity a pooled session is bound to. Includes every config
+// field that changes wire behaviour or signing; secrets enter
+// only as SHA-256 fingerprints.
+pub fn smtp_pool_key(config: Config) -> str {
+    "${lower(config.host)}|${config.port}|${lower(config.tls)}|${lower(config.auth)}|${config.username}|${lower(config.helo)}|${lower(config.tls_server_name)}|${config.tls_root_pem}|${config.connect_timeout_ms}|${config.read_timeout_ms}|${config.write_timeout_ms}|${secret_fingerprint(config.password)}|${secret_fingerprint(config.oauth_token)}|${config.dkim_domain}|${config.dkim_selector}|${lower(config.dkim_algorithm)}|${secret_fingerprint(config.dkim_private_key)}|${config.allow_insecure_plain}|${config.allow_password_fallback}"
+}
+
+fn scrubbed_config(config: Config) -> Config {
+    let out = config.clone()
+    out.password = "".clone()
+    out.oauth_token = "".clone()
+    out
+}
+
+pub fn smtp_pool_checkout(move pool: SmtpPool, config: Config) -> (SmtpPool, Result<Smtp, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let config_ok = validate_config(config)
+    if config_ok is .Err(m) { return (pool, .Err(m.clone())) }
+    let key = smtp_pool_key(config)
+    if pool.key.is_empty() {
+        pool.key = key.clone()
+        pool.host = lower(config.host)
+        pool.port = config.port
+        pool.username = config.username.clone()
+        pool.tls = lower(config.tls)
+    } else if pool.key != key {
+        return (pool, .Err("config: smtp pool is bound to a different config identity; use a separate pool per host/account"))
+    }
+    loop {
+        if pool.idle.is_empty() { break }
+        let popped: Option<Smtp> = try { .Some(pool.idle.pop()?) } catch { _ => .None }
+        let session = match move popped {
+            .Some(v) => v,
+            .None => break,
+        }
+        if !session.alive {
+            smtp_close(move session)
+            continue
+        }
+        let (s1, noop_r) = smtp_noop(move session)
+        if noop_r is .Err(_) {
+            smtp_close(move s1)
+            continue
+        }
+        s1.config = scrubbed_config(config)
+        s1.budget = mail_budget_from_config(config)
+        return (pool, .Ok(s1))
+    }
+    match smtp_connect(config) {
+        .Ok(session) => (pool, .Ok(session)),
+        .Err(m) => (pool, .Err(m.clone())),
+    }
+}
+
+// Return a session to the pool. Dead sessions, sessions from a
+// different host/account/TLS mode, and sessions beyond
+// max_idle are closed instead of pooled.
+pub fn smtp_pool_checkin(move pool: SmtpPool, move session: Smtp) -> SmtpPool
+    needs { std.os.Libc, std.sys.Net, tls.Tls }
+{
+    let foreign = !pool.key.is_empty()
+        && (lower(session.config.host) != pool.host
+            || session.config.port != pool.port
+            || session.config.username != pool.username
+            || lower(session.config.tls) != pool.tls)
+    if !session.alive || foreign || pool.idle.len() >= pool.max_idle {
+        smtp_close(move session)
+        return pool
+    }
+    pool.idle.push(move session)
+    pool
+}
+
+// QUIT every idle session and consume the pool.
+pub fn smtp_pool_close(move pool: SmtpPool)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
+{
+    let SmtpPool { idle, .. } = move pool
+    for session in move idle {
+        let _bye = smtp_quit(move session)
+    }
+}
+
+
+// ---------- persistent outbox ----------
+//
+// One file per message in a caller-owned directory:
+//   <id>.outbox     queued, ready to send
+//   <id>.sending    claimed by a drain in progress
+//   <id>.dead       permanent failure, kept for inspection
+//   <id>.ambiguous  DATA outcome unknown; NEVER auto-retried,
+//                   reconcile by Message-ID first
+// The file stores the rendered (and DKIM-signed) MIME plus
+// envelope, SHA-256-checked on decode, so a retry sends the
+// identical bytes under the identical Message-ID. Enqueue is
+// write-atomic under a directory lock; claiming is an atomic
+// rename; a crash mid-drain leaves .sending, which
+// outbox_recover moves to .ambiguous (the message may have
+// been accepted -- resending blindly could duplicate it).
+// No credentials are stored: config is supplied at drain time.
+// The directory must be private to the caller (message bodies
+// at rest); this package does not encrypt it.
+
+pub struct OutboxEntry {
+    id: str = "",
+    message_id: str = "",
+    from_email: str = "",
+    rcpts: Vec<str> = [],
+    mime: str = "",
+    attempts: u64 = 0,
+}
+
+pub fn outbox_id_for(message_id: str) -> str {
+    std.enc.hex_str(sha256_vec(std.bytes.of_str(message_id)))[0..32].clone()
+}
+
+fn outbox_dir_ok(dir: str) -> Result<bool, str> {
+    if dir.is_empty() || has_ctl(dir) || dir.len() > 1024 {
+        return .Err("config: outbox directory is empty, too long, or contains a control character")
+    }
+    .Ok(true)
+}
+
+fn outbox_path(dir: str, id: str, state: str) -> str {
+    let base = if dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir.clone() }
+    "${base}/${id}.${state}"
+}
+
+fn outbox_id_ok(id: str) -> bool {
+    if id.len() != 32 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= id.len() { break }
+        let b = id.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn outbox_encode(entry: OutboxEntry) -> Result<str, str> {
+    if !outbox_id_ok(entry.id) || entry.id != outbox_id_for(entry.message_id) {
+        return .Err("validation: outbox entry id does not match its Message-ID")
+    }
+    if !is_valid_address(entry.from_email) || entry.rcpts.is_empty()
+        || entry.rcpts.len() > MAX_RECIPIENTS {
+        return .Err("validation: outbox entry envelope is invalid")
+    }
+    for rcpt in entry.rcpts {
+        if !is_valid_address(rcpt) {
+            return .Err("validation: outbox entry recipient is invalid: ${rcpt}")
+        }
+    }
+    if entry.mime.is_empty() || entry.mime.len() > MAX_MESSAGE_BYTES {
+        return .Err("budget: outbox entry MIME is empty or exceeds ${MAX_MESSAGE_BYTES} bytes")
+    }
+    let out = "bloodstack-outbox-v1\n".clone()
+    out.push("id=${entry.id}\n")
+    out.push("message_id_b64=${base64_text(entry.message_id)}\n")
+    out.push("from_b64=${base64_text(entry.from_email)}\n")
+    for rcpt in entry.rcpts {
+        out.push("rcpt_b64=${base64_text(rcpt)}\n")
+    }
+    out.push("attempts=${entry.attempts}\n")
+    out.push("mime_sha256=${std.enc.hex_str(sha256_vec(std.bytes.of_str(entry.mime)))}\n")
+    for chunk in base64_wrapped(std.bytes.of_str(entry.mime)).split("\r\n") {
+        if !chunk.is_empty() { out.push("mime_b64=${chunk}\n") }
+    }
+    .Ok(out)
+}
+
+pub fn outbox_decode(text: str) -> Result<OutboxEntry, str> {
+    if text.len() > MAX_MESSAGE_BYTES + 1048576 {
+        return .Err("budget: outbox entry file is too large")
+    }
+    let entry = OutboxEntry {}
+    let mime_b64 = "".clone()
+    let want_sha = "".clone()
+    let seen_header = false
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        if !seen_header {
+            if line != "bloodstack-outbox-v1" {
+                return .Err("validation: not a bloodstack-outbox-v1 entry")
+            }
+            seen_header = true
+            continue
+        }
+        let eq = find_opt(line, "=", 0)
+        if eq is .None {
+            return .Err("validation: malformed outbox entry line")
+        }
+        let at = eq ?? 0
+        let key = line[0..at].clone()
+        let value = line[at + 1..line.len()].clone()
+        if key == "id" {
+            entry.id = value
+        } else if key == "message_id_b64" || key == "from_b64" || key == "rcpt_b64" {
+            let decoded = match base64_decode(value) {
+                .Ok(v) => match strict_utf8(v) {
+                    .Some(t) => t,
+                    .None => return .Err("validation: outbox entry field is not valid UTF-8"),
+                },
+                .Err(m) => return .Err("validation: bad outbox entry field: ${m}"),
+            }
+            if key == "message_id_b64" { entry.message_id = decoded }
+            else if key == "from_b64" { entry.from_email = decoded }
+            else { entry.rcpts.push(decoded) }
+        } else if key == "attempts" {
+            if value.is_empty() || value.len() > 6 {
+                return .Err("validation: malformed outbox attempts")
+            }
+            let n: u64 = 0
+            let i: u64 = 0
+            loop {
+                if i >= value.len() { break }
+                let b = value.byte(i)
+                if b < 48 || b > 57 {
+                    return .Err("validation: malformed outbox attempts")
+                }
+                n = n * 10 + (b - 48).to_u64()
+                i = i + 1
+            }
+            entry.attempts = n
+        } else if key == "mime_sha256" {
+            want_sha = value
+        } else if key == "mime_b64" {
+            mime_b64.push(value)
+        } else {
+            return .Err("validation: unknown outbox entry field: ${key}")
+        }
+    }
+    if !seen_header || want_sha.is_empty() || mime_b64.is_empty() {
+        return .Err("validation: incomplete outbox entry")
+    }
+    let mime_bytes = match base64_decode(mime_b64) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("validation: bad outbox MIME encoding: ${m}"),
+    }
+    if std.enc.hex_str(sha256_vec(mime_bytes)) != want_sha {
+        return .Err("validation: outbox entry MIME SHA-256 mismatch; refusing to send corrupt entry")
+    }
+    entry.mime = match strict_utf8(mime_bytes) {
+        .Some(t) => t,
+        .None => return .Err("validation: outbox MIME is not valid UTF-8"),
+    }
+    // Re-encode check: id/envelope/size invariants all hold.
+    match outbox_encode(entry) {
+        .Ok(_) => .Ok(entry),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// Where an outcome sends the entry next: "done" (delete),
+// "retry" (back to queued), "dead" (permanent), "ambiguous"
+// (never auto-retry).
+pub fn outbox_next_state(outcome: SendOutcome) -> str {
+    if outcome.kind == "accepted" { return "done".clone() }
+    if outcome.kind == "ambiguous" { return "ambiguous".clone() }
+    if outcome.retryable { return "retry".clone() }
+    "dead".clone()
+}
+
+fn outbox_lock(dir: str) -> Result<std.sys.Fs.Lock, str>
+    needs { std.sys.Fs }
+{
+    let made: Result<bool, str> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(true)
+    } catch { _ => .Err("transport: cannot create outbox directory ${dir}") }
+    if made is .Err(m) { return .Err(m.clone()) }
+    try { .Ok(std.sys.Fs.lock_path(outbox_path(dir, "outbox", "lock"))?) }
+    catch { _ => .Err("transport: cannot lock outbox directory ${dir}") }
+}
+
+fn outbox_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+// Render, sign, and durably queue a message. The Message-ID
+// is fixed here (generated when empty) and returned in the
+// entry; enqueueing the same Message-ID twice is refused in
+// every state, so a caller retry cannot double-queue.
+pub fn outbox_enqueue(dir: str, config: Config, msg: Message) -> Result<OutboxEntry, str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let dir_ok = outbox_dir_ok(dir)
+    if dir_ok is .Err(m) { return .Err(m.clone()) }
+    let config_ok = validate_config(config)
+    if config_ok is .Err(m) { return .Err(m.clone()) }
+    let with_id = match ensure_message_id(msg) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let checked = validate_message(with_id)
+    if checked is .Err(m) { return .Err(m.clone()) }
+    let mime = match prepare_mime_random(config, with_id, std.sys.Clock.wall().ns) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let rcpts = Vec.new<str>()
+    for rcpt in envelope_recipients(with_id) { rcpts.push(rcpt.email.clone()) }
+    let entry = OutboxEntry {
+        id: outbox_id_for(with_id.message_id),
+        message_id: with_id.message_id.clone(),
+        from_email: with_id.from.email.clone(),
+        rcpts,
+        mime,
+        attempts: 0,
+    }
+    let encoded = match outbox_encode(entry) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let lock = match outbox_lock(dir) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    for state in ["outbox", "sending", "dead", "ambiguous"] {
+        if outbox_exists(outbox_path(dir, entry.id, state)) {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err("validation: outbox already holds Message-ID ${entry.message_id} (state ${state}); refusing to double-queue")
+        }
+    }
+    let written: Result<bool, str> = try {
+        std.sys.Fs.write_atomic(outbox_path(dir, entry.id, "outbox"), std.bytes.of_str(encoded))?
+        .Ok(true)
+    } catch { _ => .Err("transport: cannot write outbox entry in ${dir}") }
+    std.sys.Fs.Lock.release(move lock)
+    match written {
+        .Ok(_) => .Ok(entry),
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// Entry ids in one state ("outbox", "sending", "dead",
+// "ambiguous"), sorted for deterministic drain order.
+pub fn outbox_list(dir: str, state: str) -> Result<Vec<str>, str>
+    needs { std.sys.Fs }
+{
+    let dir_ok = outbox_dir_ok(dir)
+    if dir_ok is .Err(m) { return .Err(m.clone()) }
+    if state != "outbox" && state != "sending" && state != "dead" && state != "ambiguous" {
+        return .Err("validation: unknown outbox state: ${state}")
+    }
+    if !outbox_exists(dir) { return .Ok([]) }
+    let entries_r: Result<Vec<std.sys.DirEntry>, str> = try {
+        .Ok(std.sys.Fs.list(dir)?)
+    } catch { _ => .Err("transport: cannot list outbox directory ${dir}") }
+    let entries = match entries_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let suffix = ".${state}"
+    let ids = Vec.new<str>()
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(suffix) {
+            let id = entry.name[0..entry.name.len() - suffix.len()].clone()
+            if outbox_id_ok(id) { ids.push(id) }
+        }
+    }
+    // Insertion sort: entry counts are queue-sized, and a
+    // deterministic order keeps drains reproducible.
+    let i: u64 = 1
+    loop {
+        if i >= ids.len() { break }
+        let j = i
+        loop {
+            if j == 0 || ids[j - 1] <= ids[j] { break }
+            let tmp = ids[j - 1].clone()
+            ids[j - 1] = ids[j].clone()
+            ids[j] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    .Ok(ids)
+}
+
+pub fn outbox_read(dir: str, id: str, state: str) -> Result<OutboxEntry, str>
+    needs { std.sys.Fs }
+{
+    if !outbox_id_ok(id) {
+        return .Err("validation: malformed outbox entry id")
+    }
+    let raw_r: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read(outbox_path(dir, id, state))?)
+    } catch { _ => .Err("transport: cannot read outbox entry ${id}.${state}") }
+    let raw = match raw_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let text = match strict_utf8(raw) {
+        .Some(t) => t,
+        .None => return .Err("validation: outbox entry is not valid UTF-8"),
+    }
+    match outbox_decode(text) {
+        .Ok(entry) => if entry.id == id { .Ok(entry) } else {
+            .Err("validation: outbox entry id does not match its file name")
+        },
+        .Err(m) => .Err(m.clone()),
+    }
+}
+
+// Move every stale .sending claim (a drain that crashed) to
+// .ambiguous. Returns how many were moved. Call at startup,
+// before draining, when no other drain is running.
+pub fn outbox_recover(dir: str) -> Result<u64, str>
+    needs { std.sys.Fs }
+{
+    let dir_ok = outbox_dir_ok(dir)
+    if dir_ok is .Err(m) { return .Err(m.clone()) }
+    let lock = match outbox_lock(dir) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    let stale = match outbox_list(dir, "sending") {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Fs.Lock.release(move lock)
+            return .Err(m.clone())
+        }
+    }
+    let moved: u64 = 0
+    for id in stale {
+        let ok: bool = try {
+            std.sys.Fs.rename(outbox_path(dir, id, "sending"), outbox_path(dir, id, "ambiguous"))?
+            true
+        } catch { _ => false }
+        if ok { moved = moved + 1 }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    .Ok(moved)
+}
+
+// Drain up to max_messages queued entries over one session.
+// Each entry is claimed by atomic rename before sending and
+// settled by outcome: accepted deletes it, retryable returns
+// it to the queue with attempts+1, permanent failure parks it
+// in .dead, ambiguous parks it in .ambiguous for Message-ID
+// reconciliation (never auto-retried). A connect failure
+// leaves every entry queued and returns Err.
+pub fn outbox_drain(dir: str, config: Config, max_messages: u64) -> Result<Vec<SendOutcome>, str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots, std.sys.Random, tls.Tls }
+{
+    let dir_ok = outbox_dir_ok(dir)
+    if dir_ok is .Err(m) { return .Err(m.clone()) }
+    if max_messages == 0 || max_messages > MAX_BATCH_MESSAGES {
+        return .Err("budget: outbox drain max_messages must be between 1 and ${MAX_BATCH_MESSAGES}")
+    }
+    let queued = match outbox_list(dir, "outbox") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m.clone()),
+    }
+    if queued.is_empty() { return .Ok([]) }
+    let session = match smtp_connect(config.clone()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(redact_secrets(m, config_secrets(config))),
+    }
+    let outcomes = Vec.new<SendOutcome>()
+    let cur = move session
+    let done_count: u64 = 0
+    for id in queued {
+        if done_count >= max_messages { break }
+        if !cur.alive { break }
+        // Claim atomically; losing the rename race to another
+        // drain means that drain owns the entry.
+        let claimed: bool = try {
+            std.sys.Fs.rename(outbox_path(dir, id, "outbox"), outbox_path(dir, id, "sending"))?
+            true
+        } catch { _ => false }
+        if !claimed { continue }
+        let entry = match outbox_read(dir, id, "sending") {
+            .Ok(v) => v,
+            .Err(m) => {
+                // Corrupt entry: park it, never send it.
+                let _parked: bool = try {
+                    std.sys.Fs.rename(outbox_path(dir, id, "sending"), outbox_path(dir, id, "dead"))?
+                    true
+                } catch { _ => false }
+                outcomes.push(send_outcome_not_sent("outbox", "", m.clone(), [], []))
+                done_count = done_count + 1
+                continue
+            }
+        }
+        let msg = Message {
+            from: address(entry.from_email),
+            message_id: entry.message_id.clone(),
+        }
+        for rcpt in entry.rcpts { msg.to.push(address(rcpt)) }
+        let (next, outcome) = smtp_send_prepared_inner(move cur, msg, entry.mime)
+        cur = next
+        let clean = outcome.clone()
+        clean.reply = redact_secrets(clean.reply, config_secrets(config.clone()))
+        clean.cause = redact_secrets(clean.cause, config_secrets(config.clone()))
+        outcomes.push(clean.clone())
+        done_count = done_count + 1
+        let next_state = outbox_next_state(clean)
+        if next_state == "done" {
+            let _removed: bool = try {
+                std.sys.Fs.remove(outbox_path(dir, id, "sending"))?
+                true
+            } catch { _ => false }
+        } else if next_state == "retry" {
+            entry.attempts = entry.attempts + 1
+            match outbox_encode(entry) {
+                .Ok(encoded) => {
+                    let _written: bool = try {
+                        std.sys.Fs.write_atomic(outbox_path(dir, id, "outbox"), std.bytes.of_str(encoded))?
+                        true
+                    } catch { _ => false }
+                    if _written {
+                        let _removed: bool = try {
+                            std.sys.Fs.remove(outbox_path(dir, id, "sending"))?
+                            true
+                        } catch { _ => false }
+                    }
+                    // Write failed: entry stays .sending and
+                    // outbox_recover will park it ambiguous --
+                    // visible, never silently lost or resent.
+                },
+                .Err(_) => (),
+            }
+        } else {
+            let _parked: bool = try {
+                std.sys.Fs.rename(outbox_path(dir, id, "sending"), outbox_path(dir, id, next_state))?
+                true
+            } catch { _ => false }
+        }
+    }
+    smtp_quit(move cur)
+    .Ok(outcomes)
 }

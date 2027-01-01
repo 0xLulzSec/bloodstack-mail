@@ -9,7 +9,8 @@ Stdlib only, one connection, then exit. Modes:
     python3 examples/mock_smtp.py --port 10025 --mode starttls \\
         --cert cert.pem --key key.pem --out /tmp/smtp.json
 
-AUTH PLAIN, LOGIN, CRAM-MD5, XOAUTH2 and OAUTHBEARER are accepted
+AUTH PLAIN, LOGIN, CRAM-MD5, SCRAM-SHA-256, XOAUTH2 and
+OAUTHBEARER are accepted; PIPELINING is advertised
 for --user with --password / --token. Any number of messages may
 be sent on the connection (RSET between them). On exit a JSON
 record {auth, commands, messages} is written to --out so tests
@@ -27,6 +28,49 @@ import ssl
 import sys
 
 CRAM_CHALLENGE = "<12345.6789@mock.example.com>"
+def scram_server_exchange(initial_b64, user, password):
+    """Verify a SCRAM-SHA-256 client-first; return
+    (server_first_b64, finish) where finish(client_final_b64)
+    returns (ok, server_final_b64). Fixed mock salt/nonce."""
+    try:
+        first = base64.b64decode(initial_b64).decode()
+        assert first.startswith("n,,n=")
+        bare = first[3:]
+        attrs = dict(p.split("=", 1) for p in bare.split(","))
+        assert attrs["n"] == user
+        client_nonce = attrs["r"]
+    except Exception:
+        return None, None
+    salt = b"mock-salt-123456"
+    iterations = 4096
+    full_nonce = client_nonce + "mockservernonce"
+    server_first = (
+        f"r={full_nonce},s={base64.b64encode(salt).decode()},i={iterations}"
+    )
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+    auth_message = f"{bare},{server_first},c=biws,r={full_nonce}".encode()
+    client_sig = hmac.new(stored_key, auth_message, hashlib.sha256).digest()
+    want_proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
+    server_sig = hmac.new(server_key, auth_message, hashlib.sha256).digest()
+
+    def finish(client_final_b64):
+        try:
+            final = base64.b64decode(client_final_b64).decode()
+            proof = base64.b64decode(final.rsplit(",p=", 1)[1])
+        except Exception:
+            return False, ""
+        ok = hmac.compare_digest(proof, want_proof)
+        verifier = base64.b64encode(
+            f"v={base64.b64encode(server_sig).decode()}".encode()
+        ).decode()
+        return ok, verifier
+
+    return base64.b64encode(server_first.encode()).decode(), finish
+
+
 
 
 class Session:
@@ -97,7 +141,8 @@ class Session:
                 caps = ["250-mock.example.com"]
                 if not self.secure and self.args.mode == "starttls":
                     caps.append("250-STARTTLS")
-                caps.append("250-AUTH PLAIN LOGIN CRAM-MD5 XOAUTH2 OAUTHBEARER")
+                caps.append("250-AUTH PLAIN LOGIN CRAM-MD5 SCRAM-SHA-256 XOAUTH2 OAUTHBEARER")
+                caps.append("250-PIPELINING")
                 caps.append("250 SIZE 10485760")
                 self.send("\r\n".join(caps) + "\r\n")
             elif verb == "STARTTLS":
@@ -166,6 +211,17 @@ class Session:
                 self.args.password.encode(), CRAM_CHALLENGE.encode(), hashlib.md5
             ).hexdigest()
             self.finish_auth(mech, reply == f"{self.args.user} {digest}")
+        elif mech == "SCRAM-SHA-256":
+            server_first, finish = scram_server_exchange(
+                initial, self.args.user, self.args.password)
+            if finish is None:
+                self.send("535 authentication failed\r\n")
+                return
+            self.send(f"334 {server_first}\r\n")
+            ok, verifier = finish(self.readline() or "")
+            self.send(f"334 {verifier}\r\n")
+            self.readline()  # empty line ends the exchange
+            self.finish_auth(mech, ok)
         elif mech in ("XOAUTH2", "OAUTHBEARER"):
             if self.check_oauth(mech, initial):
                 self.finish_auth(mech, True)

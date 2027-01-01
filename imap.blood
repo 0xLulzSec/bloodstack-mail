@@ -1,7 +1,7 @@
 namespace bloodstack_mail
 
 // bloodstack-mail: IMAP client in pure Blood.
-// LOGIN and AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5),
+// LOGIN and AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5/SCRAM-SHA-256),
 // CAPABILITY, LIST, SELECT/EXAMINE, SEARCH (and UID SEARCH),
 // FETCH headers/body/full/envelope/structure (and UID FETCH),
 // APPEND, STORE, COPY, MOVE, EXPUNGE, mailbox management, STATUS,
@@ -21,8 +21,13 @@ pub struct ImapConfig {
     tls_server_name: str = "",
     tls_root_pem: str = "",
     // "login" (default), "xoauth2", "oauthbearer", "cram-md5",
-    // or "auto" (XOAUTH2 when a token is set and offered).
+    // "scram-sha-256", or "auto" (XOAUTH2/OAUTHBEARER when a
+    // token is set and offered, else SCRAM-SHA-256 when offered,
+    // else LOGIN).
     auth: str = "login",
+    // Deterministic SCRAM client nonce for tests/interop only;
+    // empty draws fresh OS entropy per AUTH (see Config).
+    scram_client_nonce: str = "",
     oauth_token: str = "",
     // Timeouts in milliseconds, 1..600000; zero is rejected
     // rather than meaning "wait forever". connect_timeout_ms
@@ -382,8 +387,13 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
     }
     let auth_mode = lower(config.auth)
     if auth_mode != "login" && auth_mode != "xoauth2" && auth_mode != "oauthbearer"
-        && auth_mode != "cram-md5" && auth_mode != "auto" && !auth_mode.is_empty() {
-        return .Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)")
+        && auth_mode != "cram-md5" && auth_mode != "scram-sha-256"
+        && auth_mode != "auto" && !auth_mode.is_empty() {
+        return .Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5, scram-sha-256 or auto)")
+    }
+    if !config.scram_client_nonce.is_empty()
+        && !scram_nonce_ok(config.scram_client_nonce) {
+        return .Err("config: scram_client_nonce must be 16..128 printable ASCII bytes without a comma")
     }
     if !is_valid_hostname(config.host) {
         return .Err("config: invalid imap host: ${sanitize_wire_text(config.host)}")
@@ -438,6 +448,7 @@ pub fn validate_imap_config(config: ImapConfig) -> Result<bool, str> {
 // LOGIN and bearer AUTHENTICATE alike, not just LOGIN.
 fn imap_credential_gate(session: Imap, mechanism: str) -> Result<bool, str> {
     if !session.secure && mechanism != "CRAM-MD5"
+        && mechanism != "SCRAM-SHA-256"
         && imap_has_capability(session.capabilities, "LOGINDISABLED") {
         return .Err("auth: server disables login on an unencrypted connection (LOGINDISABLED)")
     }
@@ -1303,13 +1314,24 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
     let conn_now = c2
     let final = r.clone()
     let cram_answer = "".clone()
+    let auth_secrets = Vec.new<str>()
     if mode == "append" && r.status == "OK" {
         // Tagged OK with no continuation: the literal was never
         // sent. This is an error, never a successful APPEND.
         let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Err("protocol: imap APPEND completed without a continuation; message was not sent"))
     }
-    if r.status == "+" {
+    // Continuations: one for payload/cram/append, two for
+    // SCRAM (server-first -> client-final, server-final ->
+    // empty line). A SCRAM exchange that reaches tagged OK
+    // without a verified server-final is refused below:
+    // mutual authentication is not optional.
+    let cont_count: u64 = 0
+    let scram_expected = "".clone()
+    let scram_verified = false
+    let scram_verify_error = "".clone()
+    loop {
+        if final.status != "+" { break }
         if mode == "none" {
             // Server waits for a continuation answer we will not
             // send; the next command would be read as that
@@ -1317,15 +1339,47 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
             let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
             return (back, .Err("protocol: imap ${verb} got an unexpected continuation request; session closed"))
         }
+        cont_count = cont_count + 1
+        if cont_count > 2 || (mode != "scram" && cont_count > 1) {
+            let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+            return (dead, .Err("protocol: imap ${verb} got an unexpected extra continuation request; session closed"))
+        }
         let answer = payload.clone()
         if mode == "cram" {
-            match cram_md5_response(username, password, r.text) {
-                .Ok(v) => { answer = v; cram_answer = answer.clone() },
+            match cram_md5_response(username, password, final.text) {
+                .Ok(v) => { answer = v; cram_answer = answer.clone(); auth_secrets = cram_secrets(username, password, final.text) },
                 .Err(m) => {
                     let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
                     return (back, .Err(m.clone()))
                 }
             }
+        }
+        if mode == "scram" && cont_count == 1 {
+            // payload carries the client nonce for this exchange.
+            match scram_client_final(username, password, payload, final.text) {
+                .Ok(fin) => {
+                    answer = fin.message_b64.clone()
+                    cram_answer = answer.clone()
+                    auth_secrets = [answer.clone()]
+                    scram_expected = fin.server_signature_b64.clone()
+                },
+                .Err(m) => {
+                    // Cancel the AUTHENTICATE so framing stays
+                    // intact, then report the refusal. No proof
+                    // was sent.
+                    let (cx, _cancelled) = conn_write(move conn_now, "*\r\n")
+                    let (cy, _drained) = imap_read_response(move cx, tag, response_deadline_ms)
+                    let back = Imap { conn: cy, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+                    return (back, .Err(m.clone()))
+                }
+            }
+        }
+        if mode == "scram" && cont_count == 2 {
+            match scram_verify_server_final(final.text, scram_expected) {
+                .Ok(_) => { scram_verified = true },
+                .Err(m) => { scram_verify_error = m.clone() },
+            }
+            answer = "".clone()
         }
         match mail_budget_charge(budget, "wire_out", "imap ${verb} continuation", answer.len() + 2) {
             .Ok(next) => { budget = next },
@@ -1345,13 +1399,14 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
         if resp2 is .Err(m) {
             let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
             if cram_answer.is_empty() { return (back, .Err(m.clone())) }
-            return (back, .Err(redact_secrets(m, cram_secrets(username, password, r.text))))
+            return (back, .Err(redact_secrets(m, auth_secrets.clone())))
         }
-        final = match resp2 { .Ok(v) => v, .Err(_) => ImapResponse {} }
+        let next_final = match resp2 { .Ok(v) => v, .Err(_) => ImapResponse {} }
         // Keep untagged lines from both halves.
         let merged = Vec.new<str>()
-        for line in r.lines { merged.push(line.clone()) }
-        for line in final.lines.clone() { merged.push(line.clone()) }
+        for line in final.lines { merged.push(line.clone()) }
+        for line in next_final.lines.clone() { merged.push(line.clone()) }
+        final = next_final
         final.lines = merged
     }
     // Charge the held response against the session aggregate;
@@ -1382,6 +1437,14 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
         let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (dead, .Err("protocol: imap ${verb} got a second continuation request; session closed"))
     }
+    if mode == "scram" && !scram_verify_error.is_empty() {
+        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+        return (back, .Err(scram_verify_error.clone()))
+    }
+    if mode == "scram" && final.status == "OK" && !scram_verified {
+        let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
+        return (back, .Err("auth: SCRAM server sent no server-final verifier; mutual authentication not proven"))
+    }
     if final.status == "OK" {
         let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         return (back, .Ok(final.clone()))
@@ -1392,14 +1455,14 @@ fn imap_exchange(move session: Imap, command: str, mode: str, username: str, pas
         let back = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
         let msg = "protocol: imap ${verb} failed: NO ${sanitize_wire_text(final.text)}"
         if cram_answer.is_empty() { return (back, .Err(msg)) }
-        return (back, .Err(redact_secrets(msg, cram_secrets(username, password, r.text))))
+        return (back, .Err(redact_secrets(msg, auth_secrets.clone())))
     }
     // BAD or an unknown tagged status: client bug or desync.
     // The session must not be reused.
     let dead = Imap { conn: conn_now, next_tag, capabilities, greeting, selected, username: sess_user, secure, authenticated, alive: false, host, allow_insecure_plain, allow_preauth, budget, response_deadline_ms }
     let msg = "protocol: imap ${verb} failed: ${sanitize_wire_text(final.status)} ${sanitize_wire_text(final.text)}; session closed"
     if cram_answer.is_empty() { return (dead, .Err(msg)) }
-    (dead, .Err(redact_secrets(msg, cram_secrets(username, password, r.text))))
+    (dead, .Err(redact_secrets(msg, auth_secrets.clone())))
 }
 
 // Refresh the capability list from the server.
@@ -1629,16 +1692,21 @@ pub fn imap_connect_login(config: ImapConfig) -> Result<Imap, str>
         imap_authenticate_oauthbearer(move session, config.username, config.oauth_token)
     } else if auth_mode == "cram-md5" {
         imap_authenticate_cram_md5(move session, config.username, config.password)
+    } else if auth_mode == "scram-sha-256" {
+        imap_authenticate_scram_sha256_nonce(move session, config.username, config.password, config.scram_client_nonce)
     } else if auth_mode == "auto" && !config.oauth_token.is_empty()
         && imap_has_capability(session.capabilities, "AUTH=XOAUTH2") {
         imap_authenticate_xoauth2(move session, config.username, config.oauth_token)
     } else if auth_mode == "auto" && !config.oauth_token.is_empty()
         && imap_has_capability(session.capabilities, "AUTH=OAUTHBEARER") {
         imap_authenticate_oauthbearer(move session, config.username, config.oauth_token)
+    } else if auth_mode == "auto" && config.oauth_token.is_empty()
+        && imap_has_capability(session.capabilities, "AUTH=SCRAM-SHA-256") {
+        imap_authenticate_scram_sha256_nonce(move session, config.username, config.password, config.scram_client_nonce)
     } else if auth_mode == "login" || auth_mode == "auto" || auth_mode.is_empty() {
         imap_login(move session, config.username, config.password)
     } else {
-        (session, Result<str, str>.Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5 or auto)"))
+        (session, Result<str, str>.Err("config: unknown imap auth mode: ${config.auth} (use login, xoauth2, oauthbearer, cram-md5, scram-sha-256 or auto)"))
     }
     if login_r is .Err(m) {
         imap_close(move s1)
@@ -2681,11 +2749,12 @@ pub fn imap_uid_expunge(move session: Imap, uid_set: str) -> (Imap, Result<str, 
 
 // ---------- AUTHENTICATE (OAuth2 / CRAM-MD5) ----------
 
-fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, secret: str) -> (Imap, Result<str, str>)
+fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, secret: str, scram_nonce: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
     if username.is_empty() || has_ctl(username) || has_ctl(secret)
-        || (mechanism != "CRAM-MD5" && secret.contains(" ")) {
+        || (mechanism != "CRAM-MD5" && mechanism != "SCRAM-SHA-256"
+            && secret.contains(" ")) {
         return (session, .Err("auth: invalid imap username or credential"))
     }
     if session.authenticated {
@@ -2708,6 +2777,13 @@ fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, sec
     } else if mechanism == "OAUTHBEARER" {
         if secret.is_empty() { return (session, .Err("auth: OAUTHBEARER needs an oauth token")) }
         imap_exec_payload(move session, "AUTHENTICATE OAUTHBEARER ${oauthbearer_response(username, secret)}", "")
+    } else if mechanism == "SCRAM-SHA-256" {
+        if secret.is_empty() { return (session, .Err("auth: SCRAM-SHA-256 needs a password")) }
+        let first = match scram_client_first(username, scram_nonce) {
+            .Ok(v) => v,
+            .Err(m) => return (session, .Err(m.clone())),
+        }
+        imap_exchange(move session, "AUTHENTICATE SCRAM-SHA-256 ${base64_text(first)}", "scram", username, secret, scram_nonce)
     } else {
         imap_exchange(move session, "AUTHENTICATE CRAM-MD5", "cram", username, secret, "")
     }
@@ -2733,21 +2809,47 @@ fn imap_authenticate_impl(move session: Imap, mechanism: str, username: str, sec
 pub fn imap_authenticate_xoauth2(move session: Imap, username: str, token: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    imap_authenticate_impl(move session, "XOAUTH2", username, token)
+    imap_authenticate_impl(move session, "XOAUTH2", username, token, "")
 }
 
 // AUTHENTICATE OAUTHBEARER (RFC 7628) with an OAuth2 token.
 pub fn imap_authenticate_oauthbearer(move session: Imap, username: str, token: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    imap_authenticate_impl(move session, "OAUTHBEARER", username, token)
+    imap_authenticate_impl(move session, "OAUTHBEARER", username, token, "")
 }
 
 // AUTHENTICATE CRAM-MD5; the password itself is never sent.
 pub fn imap_authenticate_cram_md5(move session: Imap, username: str, password: str) -> (Imap, Result<str, str>)
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, tls.Tls }
 {
-    imap_authenticate_impl(move session, "CRAM-MD5", username, password)
+    imap_authenticate_impl(move session, "CRAM-MD5", username, password, "")
+}
+
+// AUTHENTICATE SCRAM-SHA-256 (RFC 7677); the password itself
+// is never sent and the server must prove it holds the stored
+// key. A fresh OS-entropy client nonce is drawn per call.
+pub fn imap_authenticate_scram_sha256(move session: Imap, username: str, password: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    imap_authenticate_scram_sha256_nonce(move session, username, password, "")
+}
+
+// As above with a caller-set client nonce (empty = OS entropy).
+// Deterministic nonces are for tests/interop only; never reuse
+// one across connections in production.
+pub fn imap_authenticate_scram_sha256_nonce(move session: Imap, username: str, password: str, client_nonce: str) -> (Imap, Result<str, str>)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let nonce = if !client_nonce.is_empty() {
+        client_nonce.clone()
+    } else {
+        match os_random_bytes(18, "SCRAM client nonce") {
+            .Ok(v) => base64(v),
+            .Err(m) => return (session, .Err(m.clone())),
+        }
+    }
+    imap_authenticate_impl(move session, "SCRAM-SHA-256", username, password, nonce)
 }
 
 // ---------- IDLE (RFC 2177) ----------

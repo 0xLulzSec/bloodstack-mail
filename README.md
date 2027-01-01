@@ -5,8 +5,9 @@ Status: Published (pre-release) — not Shipped, not production-ready (no tag, r
 An SMTP and IMAP client with a MIME builder and DKIM signing in
 **pure Blood Lang**. Send text and HTML mail with attachments and
 inline images over STARTTLS or implicit TLS, many messages per
-connection, authenticated with AUTH PLAIN, LOGIN, CRAM-MD5, or
-OAuth2 (XOAUTH2 / OAUTHBEARER), and DKIM-signed with rsa-sha256
+connection, authenticated with AUTH SCRAM-SHA-256, PLAIN, LOGIN, CRAM-MD5,
+or OAuth2 (XOAUTH2 / OAUTHBEARER), with SMTP PIPELINING, a
+connection pool, and a persistent file outbox, and DKIM-signed with rsa-sha256
 or ed25519-sha256. Read and manage mail back with IMAP: LOGIN or
 AUTHENTICATE, LIST, SELECT/EXAMINE, SEARCH, FETCH (headers, body,
 full, envelope, body structure), APPEND, STORE, COPY, MOVE,
@@ -116,7 +117,7 @@ strings in the rendered MIME are delimiters. Nested
 | `allow_password_fallback` | `false` | opt-in: `auth: auto` with a token may fall back to password auth when no OAuth2 mechanism is offered |
 | `helo` | `localhost` | name sent with EHLO/HELO |
 | `tls` | `starttls` | `starttls` (required upgrade), `implicit` (TLS from connect, port 465 style), or `plain` (local relays only) |
-| `auth` | `auto` | `auto` picks XOAUTH2/OAUTHBEARER when `oauth_token` is set and offered, else PLAIN, LOGIN, then CRAM-MD5; or force `plain`, `login`, `cram-md5`, `xoauth2`, `oauthbearer`, `none` |
+| `auth` | `auto` | `auto` picks XOAUTH2/OAUTHBEARER when `oauth_token` is set and offered, else SCRAM-SHA-256, PLAIN, LOGIN, then CRAM-MD5; or force `scram-sha-256`, `plain`, `login`, `cram-md5`, `xoauth2`, `oauthbearer`, `none` |
 | `oauth_token` | empty | OAuth2 access token for XOAUTH2/OAUTHBEARER; obtaining/refreshing it is the caller's job, `username` is the mailbox address |
 | `dkim_domain` / `dkim_selector` / `dkim_private_key` | empty | set all three to DKIM-sign every message (see DKIM below) |
 | `dkim_algorithm` | from key | `rsa-sha256` or `ed25519-sha256` (recommended) |
@@ -315,7 +316,43 @@ Or hand the whole batch over: `send_many(config, msgs)` returns one
 `smtp_noop`, `smtp_rset`, and `smtp_close` (close without QUIT)
 round out the session operations; `session.capabilities`,
 `session.secure`, and `session.alive` are readable between sends.
-There is no pipelining: commands still run one at a time.
+When the server advertises `PIPELINING`, `MAIL FROM` and every
+`RCPT TO` are sent as one RFC 2920 group and the replies are
+consumed in order (all of them, even on failure, before RSET
+recovery); `DATA` is still sent only after every envelope
+reply is good, so one refused recipient fails the whole
+message with no partial send, exactly as without pipelining.
+
+For repeated batches, `smtp_pool_new(max_idle)` /
+`smtp_pool_checkout(pool, config)` / `smtp_pool_checkin(pool,
+session)` / `smtp_pool_close(pool)` pool idle authenticated
+sessions for one config identity (the pool key fingerprints
+the password/token and DKIM key, so a session authenticated
+under different credentials is never reused for a new
+config). Checkout NOOP-health-checks pooled sessions, drops
+dead ones, resets the aggregate budget, and connects fresh
+when the pool is empty; checkin closes dead, foreign, or
+excess sessions instead of pooling them.
+
+## Persistent outbox
+
+`outbox_enqueue(dir, config, msg)` renders and DKIM-signs the
+message once and durably queues it as one SHA-256-checked
+file in a caller-owned directory (write-atomic, under a
+directory lock; the same Message-ID can never double-queue).
+`outbox_drain(dir, config, max)` claims entries by atomic
+rename and sends the stored MIME verbatim -- same Message-ID,
+same signature -- over one session: accepted deletes the
+entry, a retryable outcome requeues it with `attempts + 1`,
+a permanent failure parks it as `.dead`, and an ambiguous
+DATA outcome parks it as `.ambiguous`, never auto-retried
+(reconcile by Message-ID). `outbox_recover(dir)` at startup
+moves stale `.sending` claims from a crashed drain to
+`.ambiguous` for the same reason. `outbox_list(dir, state)` /
+`outbox_read(dir, id, state)` inspect the queue. No
+credentials are stored (config is supplied at drain time);
+the directory holds message bodies at rest, so keep it
+private -- the package does not encrypt it.
 
 ## DKIM signing
 
@@ -452,8 +489,7 @@ fields `capabilities`, `greeting`, `selected`, `secure`, and
 
 Authentication: `ImapConfig.auth` is `"login"` by default, or
 `"xoauth2"` / `"oauthbearer"` (with `oauth_token`), `"cram-md5"`,
-or `"auto"` (XOAUTH2/OAUTHBEARER when a token is set and the server
-advertises `AUTH=XOAUTH2` / `AUTH=OAUTHBEARER`, else LOGIN). The
+or `"auto"` (XOAUTH2/OAUTHBEARER when a token is set and offered, else SCRAM-SHA-256 when offered, else LOGIN). The
 steps are also available separately as
 `imap_authenticate_xoauth2`, `imap_authenticate_oauthbearer`, and
 `imap_authenticate_cram_md5`. As with SMTP, obtaining and refreshing
@@ -508,7 +544,10 @@ custom transports: `parse_reply`, `capabilities`, `has_capability`,
 `validate_imap_config`, `choose_auth` / `choose_auth_token`, the `*_cmd`
 builders, `dot_stuff`, `base64_wrapped`, `base64_decode`,
 `encode_header` / `decode_header`, `format_date`, `xoauth2_response`,
-`oauthbearer_response`, `cram_md5_response`, `md5_bytes`,
+`oauthbearer_response`, `cram_md5_response`,
+`scram_client_first` / `scram_client_final` /
+`scram_verify_server_final`, `hmac_sha256`,
+`pbkdf2_hmac_sha256`, `md5_bytes`,
 `hmac_md5`, `rsa_sign_sha256` / `rsa_verify_sha256`, and `run_mock` /
 `run_mock_many`, which run the full EHLO → STARTTLS → AUTH →
 (MAIL → RCPT → DATA → RSET)* → QUIT sequence against scripted server
@@ -525,13 +564,22 @@ modified UTF-7 pair.
 
 ## Limits
 
-- No SMTP pipelining and no connection pooling across sessions;
-  one session sends sequentially (RSET between messages), and
+- SMTP PIPELINING covers the MAIL/RCPT envelope group only
+  (DATA and its body are never pipelined, by design, so the
+  no-partial-send outcome semantics hold); the connection
+  pool is per-process and per config identity, with no
+  background reaping -- idle sessions are health-checked at
+  checkout, and a server-side idle timeout surfaces there.
   IMAP operations on a session run one at a time.
 - OAuth2 tokens are used, not obtained: no authorization flow,
-  token refresh, or provider discovery. XOAUTH2 and OAUTHBEARER
-  only, no other SASL mechanisms (no SCRAM, DIGEST-MD5, or
-  EXTERNAL).
+  token refresh, or provider discovery. SASL mechanisms are
+  PLAIN, LOGIN, CRAM-MD5, SCRAM-SHA-256 (SMTP and IMAP, gs2
+  `n,,` -- no channel binding, so not SCRAM-SHA-256-PLUS;
+  username/password are UTF-8 as-is, no SASLprep
+  normalization; server iteration counts outside
+  4096..600000 are refused, and a server-final verifier is
+  required), XOAUTH2 and OAUTHBEARER. No DIGEST-MD5 or
+  EXTERNAL.
 - DKIM covers rsa-sha256 and ed25519-sha256 with simple/relaxed
   canonicalization (FWS around the `c=`/`q=` slash, as in
   `c=relaxed / simple`, is accepted per the RFC 6376 grammar;
@@ -545,7 +593,7 @@ modified UTF-7 pair.
   DMARC evaluation. The RSA private operation is not constant-time;
   RSA signing requires the explicit acknowledgement above.
   No S/MIME or PGP.
-- IMAP covers LOGIN, AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5),
+- IMAP covers LOGIN, AUTHENTICATE (XOAUTH2/OAUTHBEARER/CRAM-MD5/SCRAM-SHA-256),
   CAPABILITY, LIST, SELECT/EXAMINE, SEARCH and UID SEARCH, FETCH
   and UID FETCH (headers, body, full, envelope, structure),
   APPEND, STORE and UID STORE, COPY/MOVE and UID COPY/MOVE,
@@ -582,7 +630,11 @@ modified UTF-7 pair.
   `classify_smtp_failure` classify retryability (a failure after
   the DATA terminator is `unknown`), and `stable_message_id`
   derives a retry-stable Message-ID from an idempotency key.
-  There is no persistent outbox/queue in this package.
+  The persistent outbox is one file per message in a
+  caller-owned directory: no encryption at rest, no
+  cross-host coordination, no scheduled retry/backoff (the
+  caller decides when to drain), and `.dead` / `.ambiguous`
+  entries need caller reconciliation.
 - DKIM `dkim_verify` checks one signature; use
   `dkim_verify_detailed` for domain/selector/identity, strict
   From alignment (`aligned_from`: From domain equals `d=`
@@ -609,7 +661,7 @@ modified UTF-7 pair.
 
 ```bash
 blood check
-blood test    # 138 tests declared in source (135 in tests.blood +
+blood test    # 149 tests declared in source (146 in tests.blood +
               # 3 in fuzz_tests.blood), including deterministic
               # SMTP/IMAP parser fuzz; 10 are env-gated live tests
               # (vacuous without env), see tests.blood
@@ -618,7 +670,7 @@ cd examples && blood run     # example: MIME output plus mock SMTP/IMAP dialogue
 
 The live tests run against the local mock servers in `examples/`
 (plain, implicit TLS, and STARTTLS modes; AUTH PLAIN/LOGIN/
-CRAM-MD5/XOAUTH2/OAUTHBEARER on both):
+CRAM-MD5/SCRAM-SHA-256/XOAUTH2/OAUTHBEARER on both, PIPELINING advertised by the SMTP mock):
 
 ```bash
 python3 examples/mock_imap.py --port 10143 --mode plain &
