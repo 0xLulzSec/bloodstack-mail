@@ -11,8 +11,8 @@ package.lock; not vendored in this repository):
 
 - tls, tls.io, tls.awslc 0.1.0 — first-party Blood packages from
   https://github.com/anomalyco/blood (paths pkg/tls, pkg/tls/io,
-  pkg/tls/awslc), pinned at tag v0.0.29, commit
-  e81cbcb1b714fe58b5f7105029795fb684385674. That repository is
+  pkg/tls/awslc), pinned at tag v0.0.30, commit
+  c28f09053cb2fdabfd3bd6ee6aa8222ad3614309. That repository is
   MIT-licensed: Copyright (c) 2026 Anomaly. The MIT permission notice
   in that repository's LICENSE applies to those packages.
   tls.awslc is declared with allow_ffi: true: it binds, via FFI, to

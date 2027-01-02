@@ -5,6 +5,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-02
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.29 to Blood 0.0.30; package patch version bumped for the 0.0.30 retest. `blood pkg update` on Blood 0.0.30 moved tls / tls.io / tls.awslc to anomalyco/blood v0.0.30, commit c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 (package.lock + NOTICE updated). SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.2.2] - 2027-01-01
 
 ### Changed

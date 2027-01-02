@@ -30,7 +30,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-mail"]
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
 }
 ```
 
@@ -642,7 +642,7 @@ interop harness; the env-gated live tests above cover TLS against
 the mocks. Test against your provider before relying on this in
 production.
 
-Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with the
+Requires Blood 0.0.30+. Blood is pre-alpha; APIs may change with the
 language.
 
 ## License

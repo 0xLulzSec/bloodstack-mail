@@ -1,7 +1,7 @@
 /// SMTP and IMAP client with MIME builder and DKIM in pure Blood: STARTTLS, implicit TLS, OAuth2, multi-message sessions.
 Package {
     name: "bloodstack_mail"
-    version: "0.2.2"
+    version: "0.2.3"
     caps: [.Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Stdio]
     ffi: Ffi {}
